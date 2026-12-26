@@ -1,0 +1,18 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --ink: #111114;
+  --ink-secondary: #6e6e73;
+  --hairline: #e8e8ea;
+  --surface: #fafafa;
+  --paper: #ffffff;
+}
+
+body {
+  background-color: var(--paper);
+  color: var(--ink);
+  font-family: Inter, system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}

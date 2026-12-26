@@ -1,0 +1,122 @@
+name: bajar-tracker
+
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: bajar-tracker-redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    ports:
+      - "${REDIS_BIND_IP:-127.0.0.1}:${REDIS_PORT:-6382}:6379"
+    volumes:
+      - bajar_tracker_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - bajar-tracker-network
+
+  backend:
+    build:
+      context: ./backend-nest-prisma
+      dockerfile: Dockerfile
+    container_name: bajar-tracker-backend
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "${BACKEND_BIND_IP:-127.0.0.1}:${BACKEND_PORT:-4005}:4005"
+    environment:
+      NODE_ENV: production
+      PORT: 4005
+      DATABASE_URL: ${DATABASE_URL}
+      REDIS_URL: redis://redis:6379
+      CORS_ORIGIN: ${CORS_ORIGIN:-https://bajar.sheakh.qzz.io,http://localhost:3009}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:-bajar-tracker-jwt-secret-change-in-env-9988}
+      JWT_ACCESS_EXPIRY: ${JWT_ACCESS_EXPIRY:-30d}
+      RUN_MIGRATIONS: ${RUN_MIGRATIONS:-true}
+      TZ: ${TZ:-Asia/Dhaka}
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:4005/api/v1/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - bajar-tracker-network
+
+  frontend:
+    build:
+      context: ./frontend-next
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-https://apibajar.sheakh.qzz.io/api/v1}
+        NEXT_PUBLIC_GOOGLE_CLIENT_ID: ${NEXT_PUBLIC_GOOGLE_CLIENT_ID:-}
+    container_name: bajar-tracker-frontend
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "${FRONTEND_BIND_IP:-127.0.0.1}:${FRONTEND_PORT:-3009}:3008"
+    environment:
+      NODE_ENV: production
+      PORT: 3008
+      HOSTNAME: "0.0.0.0"
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-https://apibajar.sheakh.qzz.io/api/v1}
+      NEXT_PUBLIC_GOOGLE_CLIENT_ID: ${NEXT_PUBLIC_GOOGLE_CLIENT_ID:-}
+      TZ: ${TZ:-Asia/Dhaka}
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3008/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    networks:
+      - bajar-tracker-network
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: bajar-tracker-cloudflared
+    restart: unless-stopped
+    command: tunnel --no-autoupdate --protocol http2 run --token ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    env_file:
+      - path: .env
+        required: false
+    depends_on:
+      frontend:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    networks:
+      - bajar-tracker-network
+
+volumes:
+  bajar_tracker_redisdata:
+
+networks:
+  bajar-tracker-network:
+    driver: bridge

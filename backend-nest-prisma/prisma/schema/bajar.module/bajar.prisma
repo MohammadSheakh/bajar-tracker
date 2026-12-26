@@ -1,0 +1,160 @@
+enum TaxonomyType {
+  SEGMENT
+  CATEGORY
+  MENU
+}
+
+model BajarList {
+  id           String          @id @default(cuid())
+  userId       String
+  sourceListId String?
+  name         String
+  description  String?
+  isDefault    Boolean         @default(false)
+  isPublic     Boolean         @default(false)
+  createdAt    DateTime        @default(now())
+  updatedAt    DateTime        @updatedAt
+
+  user        User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sourceList  BajarList?      @relation("SavedFromList", fields: [sourceListId], references: [id], onDelete: SetNull)
+  savedCopies BajarList[]     @relation("SavedFromList")
+  taxonomies  BajarTaxonomy[]
+  foods       Food[]
+  ingredients Ingredient[]
+
+  @@index([userId])
+  @@index([userId, sourceListId])
+  @@index([isPublic])
+}
+
+model BajarTaxonomy {
+  id          String               @id @default(cuid())
+  userId      String?
+  listId      String?
+  type        TaxonomyType
+  name        String
+  slug        String
+  sortOrder   Int                  @default(0)
+  isGeneral   Boolean              @default(false)
+  createdAt   DateTime             @default(now())
+  updatedAt   DateTime             @updatedAt
+
+  user        User?                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  list        BajarList?           @relation(fields: [listId], references: [id], onDelete: Cascade)
+  foods       Food[]
+  ingredients IngredientTaxonomy[]
+
+  @@unique([listId, type, slug])
+  @@index([userId, type, sortOrder])
+  @@index([listId, type, sortOrder])
+}
+
+model Food {
+  id                String           @id @default(cuid())
+  userId            String?
+  listId            String?
+  sourceFoodId      String?
+  name              String
+  notes             String?
+  youtubeUrls       String[]         @default([])
+  taxonomyId        String?
+  isPublic          Boolean          @default(false)
+  exploreCategory   String?
+  isShared          Boolean          @default(false)
+  shareToken        String?          @unique
+  user              User?            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  list              BajarList?       @relation(fields: [listId], references: [id], onDelete: Cascade)
+  sourceFood        Food?            @relation("SavedFromFood", fields: [sourceFoodId], references: [id], onDelete: SetNull)
+  savedCopies       Food[]           @relation("SavedFromFood")
+  taxonomy          BajarTaxonomy?   @relation(fields: [taxonomyId], references: [id], onDelete: SetNull)
+  ingredients       FoodIngredient[]
+  scopedIngredients Ingredient[]     @relation("FoodScopedIngredients")
+  ratings           FoodRating[]
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
+
+  @@index([userId])
+  @@index([listId])
+  @@index([userId, sourceFoodId])
+  @@index([taxonomyId])
+  @@index([isPublic, exploreCategory])
+}
+
+model FoodRating {
+  id        String   @id @default(cuid())
+  foodId    String
+  userId    String
+  rating    Int
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  food Food @relation(fields: [foodId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([foodId, userId])
+  @@index([foodId])
+}
+
+model Ingredient {
+  id           String               @id @default(cuid())
+  userId       String?
+  listId       String?
+  scopedFoodId String?
+  name         String
+  brand        String?
+  qualityNote  String?
+  defaultQty   Decimal?             @db.Decimal(10, 3)
+  unit         String?
+  lastPrice    Decimal?             @db.Decimal(10, 2)
+  minPrice     Decimal?             @db.Decimal(10, 2)
+  maxPrice     Decimal?             @db.Decimal(10, 2)
+  priceUnit    String?
+  currency     String               @default("BDT")
+  isGeneral    Boolean              @default(false)
+  createdAt    DateTime             @default(now())
+  updatedAt    DateTime             @updatedAt
+
+  user         User?                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  list         BajarList?           @relation(fields: [listId], references: [id], onDelete: Cascade)
+  scopedFood   Food?                @relation("FoodScopedIngredients", fields: [scopedFoodId], references: [id], onDelete: Cascade)
+  foods        FoodIngredient[]
+  taxonomies   IngredientTaxonomy[]
+  priceHistory IngredientPriceLog[]
+
+  @@index([userId])
+  @@index([listId])
+  @@index([scopedFoodId])
+  @@index([name])
+  @@index([brand])
+  @@index([isGeneral])
+}
+
+model FoodIngredient {
+  foodId       String
+  ingredientId String
+  food         Food       @relation(fields: [foodId], references: [id], onDelete: Cascade)
+  ingredient   Ingredient @relation(fields: [ingredientId], references: [id], onDelete: Cascade)
+
+  @@id([foodId, ingredientId])
+}
+
+model IngredientTaxonomy {
+  ingredientId String
+  taxonomyId   String
+  ingredient   Ingredient    @relation(fields: [ingredientId], references: [id], onDelete: Cascade)
+  taxonomy     BajarTaxonomy @relation(fields: [taxonomyId], references: [id], onDelete: Cascade)
+
+  @@id([ingredientId, taxonomyId])
+}
+
+model IngredientPriceLog {
+  id           String     @id @default(cuid())
+  ingredientId String
+  price        Decimal    @db.Decimal(10, 2)
+  unit         String?
+  marketNote   String?
+  recordedAt   DateTime   @default(now())
+  ingredient   Ingredient @relation(fields: [ingredientId], references: [id], onDelete: Cascade)
+
+  @@index([ingredientId, recordedAt(sort: Desc)])
+}

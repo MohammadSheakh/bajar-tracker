@@ -1,0 +1,271 @@
+import type {
+  AuthResponse,
+  AuthUser,
+  BajarList,
+  BajarTaxonomy,
+  ExploreListsResponse,
+  ExploreResponse,
+  FoodItem,
+  IngredientItem,
+  SharedFoodResponse,
+  SharedIngredientItem,
+  TaxonomyType,
+  YoutubeRecipeSuggestion,
+} from './types';
+
+const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000/api/v1';
+const TOKEN_KEY = 'bajar_access_token';
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    public readonly status: number,
+  ) {
+    super(message);
+  }
+}
+
+export function getStoredToken(): string | null {
+  if (typeof window === 'undefined') return null;
+  return window.localStorage.getItem(TOKEN_KEY);
+}
+
+export function setStoredToken(token: string): void {
+  if (typeof window === 'undefined') return;
+  window.localStorage.setItem(TOKEN_KEY, token);
+}
+
+export function clearStoredToken(): void {
+  if (typeof window === 'undefined') return;
+  window.localStorage.removeItem(TOKEN_KEY);
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = getStoredToken();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((init?.headers as Record<string, string>) || {}),
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...init,
+    headers,
+    cache: 'no-store',
+  });
+  const json = await res.json().catch(() => ({}));
+  if (res.status === 401) {
+    clearStoredToken();
+  }
+  if (!res.ok || json.success === false) {
+    const rawMsg = json.message || json.error?.message || json.error || 'API request failed';
+    const message = Array.isArray(rawMsg) ? rawMsg.join(', ') : String(rawMsg);
+    throw new ApiError(message, res.status);
+  }
+  return json.data as T;
+}
+
+function normalizePublicIngredient(ing: any): SharedIngredientItem {
+  return {
+    ...ing,
+    defaultQty: ing.defaultQty != null ? Number(ing.defaultQty) : null,
+    lastPrice: ing.lastPrice != null ? Number(ing.lastPrice) : null,
+    minPrice: ing.minPrice != null ? Number(ing.minPrice) : null,
+    maxPrice: ing.maxPrice != null ? Number(ing.maxPrice) : null,
+  };
+}
+
+function normalizeFood(raw: any): FoodItem {
+  return {
+    id: raw.id,
+    name: raw.name,
+    notes: raw.notes ?? null,
+    youtubeUrls: Array.isArray(raw.youtubeUrls) ? raw.youtubeUrls : [],
+    taxonomyId: raw.taxonomyId ?? null,
+    isPublic: Boolean(raw.isPublic),
+    exploreCategory: raw.exploreCategory ?? null,
+    averageRating: raw.averageRating ?? null,
+    ratingCount: raw.ratingCount ?? 0,
+    isShared: Boolean(raw.isShared),
+    shareToken: raw.shareToken ?? null,
+    ingredientIds: (raw.ingredients || []).map((i: any) => i.ingredientId || i.ingredient?.id).filter(Boolean),
+  };
+}
+
+function normalizeIngredient(raw: any): IngredientItem {
+  return {
+    id: raw.id,
+    scopedFoodId: raw.scopedFoodId ?? null,
+    name: raw.name,
+    brand: raw.brand,
+    qualityNote: raw.qualityNote,
+    defaultQty: raw.defaultQty != null ? Number(raw.defaultQty) : null,
+    unit: raw.unit,
+    lastPrice: raw.lastPrice != null ? Number(raw.lastPrice) : null,
+    minPrice: raw.minPrice != null ? Number(raw.minPrice) : null,
+    maxPrice: raw.maxPrice != null ? Number(raw.maxPrice) : null,
+    priceUnit: raw.priceUnit,
+    isGeneral: Boolean(raw.isGeneral),
+    taxonomyIds: (raw.taxonomies || []).map((t: any) => t.taxonomyId || t.taxonomy?.id).filter(Boolean),
+    foodIds: (raw.foods || []).map((f: any) => f.foodId || f.food?.id).filter(Boolean),
+    priceHistory: (raw.priceHistory || []).map((p: any) => ({
+      id: p.id,
+      price: Number(p.price),
+      unit: p.unit,
+      marketNote: p.marketNote,
+      recordedAt: String(p.recordedAt).slice(0, 10),
+    })),
+  };
+}
+
+export const api = {
+  loginWithGoogle: async (idToken: string) => {
+    const data = await request<AuthResponse>('/auth/google', {
+      method: 'POST',
+      body: JSON.stringify({ idToken }),
+    });
+    setStoredToken(data.accessToken);
+    return data;
+  },
+  getMe: () => request<AuthUser>('/auth/me'),
+  logout: () => clearStoredToken(),
+
+  getLists: () => request<BajarList[]>('/lists'),
+  createList: (body: { name: string; description?: string; isPublic?: boolean }) =>
+    request<BajarList>('/lists', { method: 'POST', body: JSON.stringify(body) }),
+  updateList: (id: string, body: { name?: string; description?: string; isPublic?: boolean }) =>
+    request<BajarList>(`/lists/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteList: (id: string) => request<{ deleted: boolean }>(`/lists/${id}`, { method: 'DELETE' }),
+  getExploreLists: async (options?: { q?: string; page?: number; limit?: number }): Promise<ExploreListsResponse> => {
+    const params = new URLSearchParams();
+    if (options?.q?.trim()) params.set('q', options.q.trim());
+    if (options?.page) params.set('page', String(options.page));
+    if (options?.limit) params.set('limit', String(options.limit));
+    const qs = params.toString();
+    const raw = await request<any>(`/lists/explore${qs ? `?${qs}` : ''}`);
+    return {
+      items: (raw.items || []).map((l: any) => ({
+        ...l,
+        items: (l.items || []).map(normalizePublicIngredient),
+      })),
+      total: Number(raw.total ?? 0),
+      page: Number(raw.page ?? 1),
+      limit: Number(raw.limit ?? 12),
+      totalPages: Number(raw.totalPages ?? 1),
+    };
+  },
+  saveExploreList: (id: string) => request<BajarList>(`/lists/explore/${id}/save`, { method: 'POST' }),
+
+  getTaxonomies: (listId?: string) =>
+    request<BajarTaxonomy[]>(`/taxonomy${listId ? `?listId=${encodeURIComponent(listId)}` : ''}`),
+  createTaxonomy: (body: { type: TaxonomyType; name: string; isGeneral?: boolean; listId?: string }) =>
+    request<BajarTaxonomy>('/taxonomy', { method: 'POST', body: JSON.stringify(body) }),
+  deleteTaxonomy: (id: string) => request<{ deleted: boolean }>(`/taxonomy/${id}`, { method: 'DELETE' }),
+
+  getFoods: async (listId?: string) => {
+    const data = await request<any[]>(`/foods${listId ? `?listId=${encodeURIComponent(listId)}` : ''}`);
+    return data.map(normalizeFood);
+  },
+  createFood: async (body: {
+    name: string;
+    notes?: string;
+    youtubeUrls?: string[];
+    taxonomyId?: string;
+    isPublic?: boolean;
+    exploreCategory?: string;
+    ingredientIds?: string[];
+    listId?: string;
+  }) => normalizeFood(await request<any>('/foods', { method: 'POST', body: JSON.stringify(body) })),
+  updateFood: async (
+    id: string,
+    body: {
+      name?: string;
+      notes?: string;
+      youtubeUrls?: string[];
+      taxonomyId?: string | null;
+      isPublic?: boolean;
+      exploreCategory?: string | null;
+      ingredientIds?: string[];
+    },
+  ) => normalizeFood(await request<any>(`/foods/${id}`, { method: 'PATCH', body: JSON.stringify(body) })),
+  getExploreFoods: async (options?: {
+    category?: string;
+    q?: string;
+    page?: number;
+    limit?: number;
+  }): Promise<ExploreResponse> => {
+    const params = new URLSearchParams();
+    if (options?.category && options.category !== 'ALL') params.set('category', options.category);
+    if (options?.q?.trim()) params.set('q', options.q.trim());
+    if (options?.page) params.set('page', String(options.page));
+    if (options?.limit) params.set('limit', String(options.limit));
+    const qs = params.toString();
+    const raw = await request<any>(`/foods/explore${qs ? `?${qs}` : ''}`);
+    return {
+      categories: raw.categories || [],
+      items: (raw.items || []).map((item: any) => ({
+        ...item,
+        youtubeUrls: Array.isArray(item.youtubeUrls) ? item.youtubeUrls : [],
+        ingredients: (item.ingredients || []).map(normalizePublicIngredient),
+      })),
+      total: Number(raw.total ?? raw.items?.length ?? 0),
+      page: Number(raw.page ?? 1),
+      limit: Number(raw.limit ?? 12),
+      totalPages: Number(raw.totalPages ?? 1),
+    };
+  },
+  rateExploreFood: (id: string, rating: number) =>
+    request<{ foodId: string; averageRating: number | null; ratingCount: number; myRating: number | null }>(
+      `/foods/explore/${id}/rate`,
+      { method: 'POST', body: JSON.stringify({ rating }) },
+    ),
+  saveExploreFood: async (id: string, listId?: string) =>
+    normalizeFood(
+      await request<any>(`/foods/explore/${id}/save${listId ? `?listId=${encodeURIComponent(listId)}` : ''}`, {
+        method: 'POST',
+      }),
+    ),
+  suggestYoutube: (query: string) =>
+    request<YoutubeRecipeSuggestion[]>(`/foods/youtube-suggest?q=${encodeURIComponent(query)}`),
+  shareFood: async (id: string) => normalizeFood(await request<any>(`/foods/${id}/share`, { method: 'POST' })),
+  unshareFood: async (id: string) => normalizeFood(await request<any>(`/foods/${id}/share`, { method: 'DELETE' })),
+  getSharedFood: async (token: string): Promise<SharedFoodResponse> => {
+    const raw = await request<any>(`/foods/shared/${token}`);
+    return {
+      ...raw,
+      youtubeUrls: Array.isArray(raw.youtubeUrls) ? raw.youtubeUrls : [],
+      ingredients: (raw.ingredients || []).map(normalizePublicIngredient),
+    };
+  },
+  saveSharedFood: async (token: string) =>
+    normalizeFood(await request<any>(`/foods/shared/${token}/save`, { method: 'POST' })),
+  deleteFood: (id: string) => request<{ deleted: boolean }>(`/foods/${id}`, { method: 'DELETE' }),
+
+  getIngredients: async (listId?: string) => {
+    const params = new URLSearchParams({ includeScoped: 'true' });
+    if (listId) params.set('listId', listId);
+    const data = await request<any[]>(`/ingredients?${params.toString()}`);
+    return data.map(normalizeIngredient);
+  },
+  createIngredient: async (body: {
+    name: string;
+    brand?: string;
+    qualityNote?: string;
+    defaultQty?: number;
+    unit?: string;
+    lastPrice?: number;
+    isGeneral: boolean;
+    taxonomyIds: string[];
+    foodIds: string[];
+    listId?: string;
+  }) => normalizeIngredient(await request<any>('/ingredients', { method: 'POST', body: JSON.stringify(body) })),
+  updateIngredient: async (
+    id: string,
+    body: { name?: string; brand?: string | null; qualityNote?: string | null; isGeneral?: boolean; taxonomyIds?: string[]; foodIds?: string[] },
+  ) => normalizeIngredient(await request<any>(`/ingredients/${id}`, { method: 'PATCH', body: JSON.stringify(body) })),
+  updatePrice: async (id: string, body: { price: number; unit?: string; marketNote?: string }) =>
+    normalizeIngredient(await request<any>(`/ingredients/${id}/price`, { method: 'PATCH', body: JSON.stringify(body) })),
+  deleteIngredient: (id: string) => request<{ deleted: boolean }>(`/ingredients/${id}`, { method: 'DELETE' }),
+};
