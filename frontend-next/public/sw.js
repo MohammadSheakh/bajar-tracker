@@ -1,8 +1,13 @@
-const CACHE_NAME = 'bajar-tracker-v4';
-const STATIC_ASSETS = ['/'];
+const CACHE_NAME = 'bajar-tracker-v6';
+const PRECACHE_ASSETS = [
+  '/',
+  '/manifest.webmanifest',
+  '/icons/icon-192.png',
+  '/icons/icon-512.png',
+];
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(STATIC_ASSETS)));
+  event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(PRECACHE_ASSETS)));
   self.skipWaiting();
 });
 
@@ -13,15 +18,51 @@ self.addEventListener('activate', (event) => {
   self.clients.claim();
 });
 
+async function fetchWithTimeout(request, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(request, { signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
+
+  const url = new URL(event.request.url);
+  if (url.origin !== self.location.origin) return;
+
+  if (event.request.mode === 'navigate') {
+    event.respondWith(
+      fetchWithTimeout(event.request, 4000)
+        .then(async (res) => {
+          if (res.ok && res.type === 'basic') {
+            const clone = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
+            return res;
+          }
+          if (res.status >= 500) {
+            return (await caches.match(event.request)) || (await caches.match('/')) || res;
+          }
+          return res;
+        })
+        .catch(async () => (await caches.match(event.request)) || caches.match('/')),
+    );
+    return;
+  }
+
   event.respondWith(
-    fetch(event.request)
-      .then((res) => {
-        const clone = res.clone();
-        caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
+    caches.match(event.request).then((cached) => {
+      if (cached) return cached;
+      return fetch(event.request).then((res) => {
+        if (res.ok && res.type === 'basic') {
+          const clone = res.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
+        }
         return res;
-      })
-      .catch(() => caches.match(event.request)),
+      });
+    }),
   );
 });

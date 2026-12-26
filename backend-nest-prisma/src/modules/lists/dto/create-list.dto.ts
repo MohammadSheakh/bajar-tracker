@@ -1,4 +1,4 @@
-import { IsBoolean, IsOptional, IsString, MinLength } from 'class-validator';
+import { IsArray, IsBoolean, IsOptional, IsString, MinLength } from 'class-validator';
 
 export class CreateListDto {
   @IsString()
@@ -12,5 +12,19 @@ export class CreateListDto {
   @IsOptional()
   @IsBoolean()
   isPublic?: boolean;
-}
 
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  importGroupIds?: string[];
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  importFoodIds?: string[];
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  importIngredientIds?: string[];
+}

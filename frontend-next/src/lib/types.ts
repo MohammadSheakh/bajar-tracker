@@ -170,3 +170,60 @@ export interface YoutubeRecipeSuggestion {
   url: string;
   thumbnail: string;
 }
+
+export interface ImportLibraryGroup {
+  id: string;
+  type: TaxonomyType;
+  name: string;
+  slug: string;
+  isGeneral: boolean;
+  itemCount: number;
+}
+
+export interface ImportLibraryFood {
+  id: string;
+  name: string;
+  notes?: string | null;
+  exploreCategory?: string | null;
+  taxonomyName?: string | null;
+  itemCount: number;
+}
+
+export interface ImportLibraryItem {
+  id: string;
+  name: string;
+  brand?: string | null;
+  qualityNote?: string | null;
+  defaultQty?: number | null;
+  unit?: string | null;
+  lastPrice?: number | null;
+  priceUnit?: string | null;
+  currency?: string;
+  isGeneral: boolean;
+  groupNames: string[];
+  foodNames: string[];
+}
+
+export interface ImportLibraryList {
+  id: string;
+  name: string;
+  isDefault: boolean;
+  groups: ImportLibraryGroup[];
+  foods: ImportLibraryFood[];
+  items: ImportLibraryItem[];
+}
+
+export interface ImportLibraryResponse {
+  lists: ImportLibraryList[];
+}
+
+export interface ImportSummaryCounts {
+  groups: number;
+  foods: number;
+  items: number;
+}
+
+export interface ImportToListResponse {
+  list: BajarList;
+  imported: ImportSummaryCounts;
+}

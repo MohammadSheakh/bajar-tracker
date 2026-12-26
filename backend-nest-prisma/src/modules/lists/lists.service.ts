@@ -1,11 +1,17 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '@app/database';
+import { RedisService } from '@app/redis';
 import { CreateListDto } from './dto/create-list.dto';
 import { UpdateListDto } from './dto/update-list.dto';
+import { ImportToListDto } from './dto/import-to-list.dto';
+import { Prisma } from '@prisma/client';
 
 @Injectable()
 export class ListsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly redis: RedisService,
+  ) {}
 
   /** Ensure every user always has an initial General List. */
   async ensureDefaultList(userId: string) {
@@ -39,48 +45,495 @@ export class ListsService {
   }
 
   async findMine(userId: string) {
-    await this.ensureDefaultList(userId);
-    const lists = await this.prisma.bajarList.findMany({
-      where: { userId },
-      include: {
-        _count: {
-          select: {
-            foods: true,
-            taxonomies: true,
+    const epoch = await this.redis.getUserCatalogVersion(userId);
+    return this.redis.remember(`cache:u:${userId}:v${epoch}:lists`, 600, async () => {
+      await this.ensureDefaultList(userId);
+      const lists = await this.prisma.bajarList.findMany({
+        where: { userId },
+        include: {
+          _count: {
+            select: {
+              foods: true,
+              taxonomies: true,
+            },
+          },
+          ingredients: {
+            where: { scopedFoodId: null },
+            select: { id: true },
           },
         },
-        ingredients: {
-          where: { scopedFoodId: null },
-          select: { id: true },
-        },
-      },
-      orderBy: [{ isDefault: 'desc' }, { createdAt: 'asc' }],
-    });
+        orderBy: [{ isDefault: 'desc' }, { createdAt: 'asc' }],
+      });
 
-    return lists.map(({ ingredients, _count, ...rest }) => ({
-      ...rest,
-      itemCount: ingredients.length,
-      foodCount: _count.foods,
-      groupCount: _count.taxonomies,
-    }));
+      return lists.map(({ ingredients, _count, ...rest }) => ({
+        ...rest,
+        itemCount: ingredients.length,
+        foodCount: _count.foods,
+        groupCount: _count.taxonomies,
+      }));
+    });
   }
 
   async create(userId: string, dto: CreateListDto) {
     await this.ensureDefaultList(userId);
-    const created = await this.prisma.bajarList.create({
+    const hasImports = Boolean(
+      dto.importGroupIds?.length || dto.importFoodIds?.length || dto.importIngredientIds?.length,
+    );
+
+    const result = await this.prisma.$transaction(async (tx) => {
+      const list = await tx.bajarList.create({
+        data: {
+          userId,
+          name: dto.name.trim(),
+          description: dto.description?.trim() || undefined,
+          isDefault: false,
+          isPublic: dto.isPublic ?? false,
+        },
+      });
+
+      const imported = hasImports
+        ? await this.importIntoListTx(tx, userId, list.id, {
+            groupIds: dto.importGroupIds,
+            foodIds: dto.importFoodIds,
+            ingredientIds: dto.importIngredientIds,
+          })
+        : { groups: 0, foods: 0, items: 0 };
+
+      const hydrated = await tx.bajarList.findUniqueOrThrow({
+        where: { id: list.id },
+        include: {
+          _count: { select: { foods: true, taxonomies: true } },
+          ingredients: { where: { scopedFoodId: null }, select: { id: true } },
+        },
+      });
+
+      const { ingredients, _count, ...rest } = hydrated;
+      return {
+        ...rest,
+        itemCount: ingredients.length,
+        foodCount: _count.foods,
+        groupCount: _count.taxonomies,
+        imported,
+      };
+    });
+
+    await this.redis.invalidateUserCatalog(userId);
+    if (dto.isPublic) {
+      await this.redis.invalidateExploreLists();
+    }
+    return result;
+  }
+
+  /** Return all source lists with their groups, foods, and standalone items for cross-list import. */
+  async getImportLibrary(userId: string, excludeListId?: string) {
+    const epoch = await this.redis.getUserCatalogVersion(userId);
+    const allLists = await this.redis.remember(`cache:u:${userId}:v${epoch}:library`, 600, async () => {
+      await this.ensureDefaultList(userId);
+      const lists = await this.prisma.bajarList.findMany({
+        where: { userId },
+        orderBy: [{ isDefault: 'desc' }, { createdAt: 'asc' }],
+        include: {
+          taxonomies: {
+            orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+            include: { _count: { select: { ingredients: true } } },
+          },
+          foods: {
+            orderBy: { createdAt: 'desc' },
+            include: {
+              _count: { select: { ingredients: true } },
+              taxonomy: { select: { id: true, name: true } },
+            },
+          },
+          ingredients: {
+            where: { scopedFoodId: null },
+            orderBy: { updatedAt: 'desc' },
+            include: {
+              taxonomies: { include: { taxonomy: { select: { id: true, name: true, type: true } } } },
+              foods: { include: { food: { select: { id: true, name: true } } } },
+            },
+          },
+        },
+      });
+
+      return lists.map((l) => ({
+        id: l.id,
+        name: l.name,
+        isDefault: l.isDefault,
+        groups: l.taxonomies.map((t) => ({
+          id: t.id,
+          type: t.type,
+          name: t.name,
+          slug: t.slug,
+          isGeneral: t.isGeneral,
+          itemCount: t._count.ingredients,
+        })),
+        foods: l.foods.map((f) => ({
+          id: f.id,
+          name: f.name,
+          notes: f.notes,
+          exploreCategory: f.exploreCategory,
+          taxonomyName: f.taxonomy?.name || null,
+          itemCount: f._count.ingredients,
+        })),
+        items: l.ingredients.map((i) => ({
+          id: i.id,
+          name: i.name,
+          brand: i.brand,
+          qualityNote: i.qualityNote,
+          defaultQty: i.defaultQty != null ? Number(i.defaultQty) : null,
+          unit: i.unit,
+          lastPrice: i.lastPrice != null ? Number(i.lastPrice) : null,
+          priceUnit: i.priceUnit,
+          currency: i.currency,
+          isGeneral: i.isGeneral,
+          groupNames: i.taxonomies.map((t) => t.taxonomy.name),
+          foodNames: i.foods.map((f) => f.food.name),
+        })),
+      }));
+    });
+
+    return {
+      lists: excludeListId ? allLists.filter((l) => l.id !== excludeListId) : allLists,
+    };
+  }
+
+  /** Import selected groups, foods, and standalone items into an existing list owned by the user. */
+  async importIntoList(userId: string, targetListId: string, dto: ImportToListDto) {
+    const response = await this.prisma.$transaction(async (tx) => {
+      const targetList = await tx.bajarList.findFirst({
+        where: { id: targetListId, userId },
+        select: { id: true, isPublic: true },
+      });
+      if (!targetList) throw new NotFoundException('List not found');
+
+      const imported = await this.importIntoListTx(tx, userId, targetListId, dto);
+
+      const updated = await tx.bajarList.findUniqueOrThrow({
+        where: { id: targetListId },
+        include: {
+          _count: { select: { foods: true, taxonomies: true } },
+          ingredients: { where: { scopedFoodId: null }, select: { id: true } },
+        },
+      });
+      const { ingredients, _count, ...rest } = updated;
+      return {
+        isPublic: targetList.isPublic,
+        payload: {
+          list: {
+            ...rest,
+            itemCount: ingredients.length,
+            foodCount: _count.foods,
+            groupCount: _count.taxonomies,
+          },
+          imported,
+        },
+      };
+    });
+
+    await this.redis.invalidateUserCatalog(userId);
+    if (response.isPublic) {
+      await this.redis.invalidateExploreLists();
+    }
+    return response.payload;
+  }
+
+  private async upsertIngredientIntoListTx(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    targetListId: string,
+    srcIng: {
+      id: string;
+      name: string;
+      brand: string | null;
+      qualityNote: string | null;
+      defaultQty: Prisma.Decimal | number | null;
+      unit: string | null;
+      lastPrice: Prisma.Decimal | number | null;
+      minPrice: Prisma.Decimal | number | null;
+      maxPrice: Prisma.Decimal | number | null;
+      priceUnit: string | null;
+      currency: string;
+      isGeneral: boolean;
+    },
+    ingMap: Map<string, string>,
+  ): Promise<{ id: string; created: boolean }> {
+    const cached = ingMap.get(srcIng.id);
+    if (cached) return { id: cached, created: false };
+
+    const existing = await tx.ingredient.findFirst({
+      where: {
+        userId,
+        listId: targetListId,
+        scopedFoodId: null,
+        name: { equals: srcIng.name, mode: 'insensitive' },
+        brand: srcIng.brand ?? null,
+      },
+      select: { id: true },
+    });
+    if (existing) {
+      ingMap.set(srcIng.id, existing.id);
+      return { id: existing.id, created: false };
+    }
+
+    const created = await tx.ingredient.create({
       data: {
         userId,
-        name: dto.name.trim(),
-        description: dto.description?.trim() || undefined,
-        isDefault: false,
-        isPublic: dto.isPublic ?? false,
+        listId: targetListId,
+        name: srcIng.name,
+        brand: srcIng.brand,
+        qualityNote: srcIng.qualityNote,
+        defaultQty: srcIng.defaultQty,
+        unit: srcIng.unit,
+        lastPrice: srcIng.lastPrice,
+        minPrice: srcIng.minPrice,
+        maxPrice: srcIng.maxPrice,
+        priceUnit: srcIng.priceUnit,
+        currency: srcIng.currency,
+        isGeneral: srcIng.isGeneral,
       },
     });
+    if (srcIng.lastPrice != null) {
+      await tx.ingredientPriceLog.create({
+        data: {
+          ingredientId: created.id,
+          price: srcIng.lastPrice,
+          unit: srcIng.priceUnit || srcIng.unit,
+        },
+      });
+    }
+    ingMap.set(srcIng.id, created.id);
+    return { id: created.id, created: true };
+  }
+
+  private async importIntoListTx(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    targetListId: string,
+    dto: ImportToListDto,
+  ): Promise<{ groups: number; foods: number; items: number }> {
+    const groupIds = Array.from(new Set(dto.groupIds || [])).filter(Boolean);
+    const foodIds = Array.from(new Set(dto.foodIds || [])).filter(Boolean);
+    const ingredientIds = Array.from(new Set(dto.ingredientIds || [])).filter(Boolean);
+
+    let importedGroups = 0;
+    let importedFoods = 0;
+    let importedItems = 0;
+
+    const taxMap = new Map<string, string>();
+    const ingMap = new Map<string, string>();
+
+    if (groupIds.length > 0) {
+      const sourceGroups = await tx.bajarTaxonomy.findMany({
+        where: { id: { in: groupIds }, userId, listId: { not: targetListId } },
+        include: {
+          ingredients: {
+            include: { ingredient: true },
+          },
+        },
+      });
+
+      for (const srcGroup of sourceGroups) {
+        let targetTax = await tx.bajarTaxonomy.findUnique({
+          where: {
+            listId_type_slug: {
+              listId: targetListId,
+              type: srcGroup.type,
+              slug: srcGroup.slug,
+            },
+          },
+        });
+        if (!targetTax) {
+          targetTax = await tx.bajarTaxonomy.create({
+            data: {
+              userId,
+              listId: targetListId,
+              type: srcGroup.type,
+              name: srcGroup.name,
+              slug: srcGroup.slug,
+              sortOrder: srcGroup.sortOrder,
+              isGeneral: srcGroup.isGeneral,
+            },
+          });
+          importedGroups++;
+        }
+        taxMap.set(srcGroup.id, targetTax.id);
+
+        for (const link of srcGroup.ingredients) {
+          if (link.ingredient.scopedFoodId !== null) continue;
+          const res = await this.upsertIngredientIntoListTx(tx, userId, targetListId, link.ingredient, ingMap);
+          if (res.created) importedItems++;
+          await tx.ingredientTaxonomy.createMany({
+            data: [{ ingredientId: res.id, taxonomyId: targetTax.id }],
+            skipDuplicates: true,
+          });
+        }
+      }
+    }
+
+    if (ingredientIds.length > 0) {
+      const sourceItems = await tx.ingredient.findMany({
+        where: {
+          id: { in: ingredientIds },
+          userId,
+          scopedFoodId: null,
+          listId: { not: targetListId },
+        },
+        include: { taxonomies: { include: { taxonomy: true } } },
+      });
+
+      for (const srcIng of sourceItems) {
+        const res = await this.upsertIngredientIntoListTx(tx, userId, targetListId, srcIng, ingMap);
+        if (res.created) importedItems++;
+
+        const mappedTaxIds: string[] = [];
+        for (const tLink of srcIng.taxonomies) {
+          const mapped = taxMap.get(tLink.taxonomyId);
+          if (mapped) {
+            mappedTaxIds.push(mapped);
+            continue;
+          }
+          const matchingTargetTax = await tx.bajarTaxonomy.findUnique({
+            where: {
+              listId_type_slug: {
+                listId: targetListId,
+                type: tLink.taxonomy.type,
+                slug: tLink.taxonomy.slug,
+              },
+            },
+            select: { id: true },
+          });
+          if (matchingTargetTax) mappedTaxIds.push(matchingTargetTax.id);
+        }
+
+        if (mappedTaxIds.length > 0) {
+          await tx.ingredientTaxonomy.createMany({
+            data: mappedTaxIds.map((taxonomyId) => ({ ingredientId: res.id, taxonomyId })),
+            skipDuplicates: true,
+          });
+        }
+      }
+    }
+
+    if (foodIds.length > 0) {
+      const sourceFoods = await tx.food.findMany({
+        where: { id: { in: foodIds }, userId, listId: { not: targetListId } },
+        include: {
+          taxonomy: true,
+          ingredients: { include: { ingredient: true } },
+        },
+      });
+
+      for (const srcFood of sourceFoods) {
+        let targetTaxId: string | null = null;
+        if (srcFood.taxonomyId && srcFood.taxonomy) {
+          const mapped = taxMap.get(srcFood.taxonomyId);
+          if (mapped) {
+            targetTaxId = mapped;
+          } else {
+            const matchingTax = await tx.bajarTaxonomy.findUnique({
+              where: {
+                listId_type_slug: {
+                  listId: targetListId,
+                  type: srcFood.taxonomy.type,
+                  slug: srcFood.taxonomy.slug,
+                },
+              },
+              select: { id: true },
+            });
+            targetTaxId = matchingTax?.id || null;
+          }
+        }
+
+        let targetFood = await tx.food.findFirst({
+          where: {
+            userId,
+            listId: targetListId,
+            name: { equals: srcFood.name, mode: 'insensitive' },
+          },
+        });
+
+        if (!targetFood) {
+          targetFood = await tx.food.create({
+            data: {
+              userId,
+              listId: targetListId,
+              name: srcFood.name,
+              notes: srcFood.notes,
+              youtubeUrls: srcFood.youtubeUrls || [],
+              taxonomyId: targetTaxId,
+              exploreCategory: srcFood.exploreCategory,
+              isPublic: false,
+              isShared: false,
+            },
+          });
+          importedFoods++;
+        }
+
+        for (const link of srcFood.ingredients) {
+          const srcIng = link.ingredient;
+          let targetIngId: string;
+
+          if (!srcIng.scopedFoodId) {
+            const res = await this.upsertIngredientIntoListTx(tx, userId, targetListId, srcIng, ingMap);
+            if (res.created) importedItems++;
+            targetIngId = res.id;
+          } else {
+            const existingScoped = await tx.ingredient.findFirst({
+              where: {
+                userId,
+                listId: targetListId,
+                scopedFoodId: targetFood.id,
+                name: { equals: srcIng.name, mode: 'insensitive' },
+                brand: srcIng.brand ?? null,
+              },
+              select: { id: true },
+            });
+            if (existingScoped) {
+              targetIngId = existingScoped.id;
+            } else {
+              const clonedScoped = await tx.ingredient.create({
+                data: {
+                  userId,
+                  listId: targetListId,
+                  scopedFoodId: targetFood.id,
+                  name: srcIng.name,
+                  brand: srcIng.brand,
+                  qualityNote: srcIng.qualityNote,
+                  defaultQty: srcIng.defaultQty,
+                  unit: srcIng.unit,
+                  lastPrice: srcIng.lastPrice,
+                  minPrice: srcIng.minPrice,
+                  maxPrice: srcIng.maxPrice,
+                  priceUnit: srcIng.priceUnit,
+                  currency: srcIng.currency,
+                  isGeneral: false,
+                },
+              });
+              if (srcIng.lastPrice != null) {
+                await tx.ingredientPriceLog.create({
+                  data: {
+                    ingredientId: clonedScoped.id,
+                    price: srcIng.lastPrice,
+                    unit: srcIng.priceUnit || srcIng.unit,
+                  },
+                });
+              }
+              targetIngId = clonedScoped.id;
+            }
+          }
+
+          await tx.foodIngredient.createMany({
+            data: [{ foodId: targetFood.id, ingredientId: targetIngId }],
+            skipDuplicates: true,
+          });
+        }
+      }
+    }
+
     return {
-      ...created,
-      itemCount: 0,
-      foodCount: 0,
-      groupCount: 0,
+      groups: importedGroups,
+      foods: importedFoods,
+      items: importedItems,
     };
   }
 
@@ -100,6 +553,10 @@ export class ListsService {
       },
     });
     const { ingredients, _count, ...rest } = updated;
+    await this.redis.invalidateUserCatalog(userId);
+    if (existing.isPublic || dto.isPublic !== undefined) {
+      await this.redis.invalidateExploreLists();
+    }
     return {
       ...rest,
       itemCount: ingredients.length,
@@ -115,60 +572,81 @@ export class ListsService {
       throw new BadRequestException('Your default General List cannot be deleted');
     }
     await this.prisma.bajarList.delete({ where: { id } });
+    await Promise.all([
+      this.redis.invalidateUserCatalog(userId),
+      this.redis.invalidateExploreFoods(),
+      ...(existing.isPublic ? [this.redis.invalidateExploreLists()] : []),
+    ]);
     return { id, deleted: true };
   }
 
   async findExplore(currentUserId: string, q?: string, page = 1, limit = 12) {
-    const [lists, savedLists] = await Promise.all([
-      this.prisma.bajarList.findMany({
-        where: { isPublic: true },
-        include: {
-          user: { select: { id: true, name: true } },
-          taxonomies: { orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }] },
-          ingredients: {
-            where: { scopedFoodId: null },
-            include: { taxonomies: { select: { taxonomyId: true } } },
-            orderBy: { updatedAt: 'desc' },
+    const [listsEpoch, metaEpoch] = await Promise.all([
+      this.redis.getExploreListsVersion(),
+      this.redis.getUserExploreMetaVersion(currentUserId),
+    ]);
+
+    const [catalog, userMeta] = await Promise.all([
+      this.redis.remember(`cache:explore:lists:v${listsEpoch}`, 600, async () => {
+        const lists = await this.prisma.bajarList.findMany({
+          where: { isPublic: true },
+          include: {
+            user: { select: { id: true, name: true } },
+            taxonomies: { orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }] },
+            ingredients: {
+              where: { scopedFoodId: null },
+              include: { taxonomies: { select: { taxonomyId: true } } },
+              orderBy: { updatedAt: 'desc' },
+            },
+            _count: { select: { foods: true } },
           },
-          _count: { select: { foods: true } },
-        },
-        orderBy: { updatedAt: 'desc' },
+          orderBy: { updatedAt: 'desc' },
+        });
+        return lists.map((list) => ({
+          id: list.id,
+          ownerId: list.userId,
+          name: list.name,
+          description: list.description,
+          ownerName: list.user?.name || 'Someone',
+          groupCount: list.taxonomies.length,
+          foodCount: list._count.foods,
+          groups: list.taxonomies.map((t) => ({ id: t.id, name: t.name, type: t.type })),
+          items: list.ingredients.map((ing) => ({
+            id: ing.id,
+            name: ing.name,
+            brand: ing.brand,
+            qualityNote: ing.qualityNote,
+            defaultQty: ing.defaultQty,
+            unit: ing.unit,
+            lastPrice: ing.lastPrice,
+            minPrice: ing.minPrice,
+            maxPrice: ing.maxPrice,
+            priceUnit: ing.priceUnit,
+            isGeneral: ing.isGeneral,
+            taxonomyIds: ing.taxonomies.map((t) => t.taxonomyId),
+          })),
+          updatedAt: list.updatedAt,
+        }));
       }),
-      this.prisma.bajarList.findMany({
-        where: { userId: currentUserId, sourceListId: { not: null } },
-        select: { sourceListId: true },
+      this.redis.remember(`cache:u:${currentUserId}:exmeta:v${metaEpoch}:lists`, 600, async () => {
+        const savedLists = await this.prisma.bajarList.findMany({
+          where: { userId: currentUserId, sourceListId: { not: null } },
+          select: { sourceListId: true },
+        });
+        return {
+          savedSourceIds: savedLists.map((l) => l.sourceListId).filter((id): id is string => Boolean(id)),
+        };
       }),
     ]);
 
-    const savedSourceIds = new Set(savedLists.map((l) => l.sourceListId).filter(Boolean));
+    const savedSourceIds = new Set(userMeta.savedSourceIds);
     const searchFilter = q?.trim().toLowerCase();
 
-    const formatted = lists
-      .map((list) => ({
-        id: list.id,
-        name: list.name,
-        description: list.description,
-        ownerName: list.user?.name || 'Someone',
-        isOwner: list.userId === currentUserId,
+    const formatted = catalog
+      .map(({ ownerId, ...list }) => ({
+        ...list,
+        isOwner: ownerId === currentUserId,
         isSaved: savedSourceIds.has(list.id),
-        groupCount: list.taxonomies.length,
-        foodCount: list._count.foods,
-        groups: list.taxonomies.map((t) => ({ id: t.id, name: t.name, type: t.type })),
-        items: list.ingredients.map((ing) => ({
-          id: ing.id,
-          name: ing.name,
-          brand: ing.brand,
-          qualityNote: ing.qualityNote,
-          defaultQty: ing.defaultQty,
-          unit: ing.unit,
-          lastPrice: ing.lastPrice,
-          minPrice: ing.minPrice,
-          maxPrice: ing.maxPrice,
-          priceUnit: ing.priceUnit,
-          isGeneral: ing.isGeneral,
-          taxonomyIds: ing.taxonomies.map((t) => t.taxonomyId),
-        })),
-        updatedAt: list.updatedAt,
       }))
       .filter((list) => {
         if (!searchFilter) return true;
@@ -351,6 +829,10 @@ export class ListsService {
     });
 
     if (!createdList) return null;
+    await Promise.all([
+      this.redis.invalidateUserCatalog(userId),
+      this.redis.invalidateUserExploreMeta(userId),
+    ]);
     const { ingredients, _count, ...rest } = createdList;
     return {
       ...rest,

@@ -6,6 +6,9 @@ import type {
   ExploreListsResponse,
   ExploreResponse,
   FoodItem,
+  ImportLibraryResponse,
+  ImportSummaryCounts,
+  ImportToListResponse,
   IngredientItem,
   SharedFoodResponse,
   SharedIngredientItem,
@@ -15,6 +18,7 @@ import type {
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000/api/v1';
 const TOKEN_KEY = 'bajar_access_token';
+const USER_KEY = 'bajar_auth_user_v1';
 
 export class ApiError extends Error {
   constructor(
@@ -23,6 +27,15 @@ export class ApiError extends Error {
   ) {
     super(message);
   }
+}
+
+export function isOfflineOrServerDown(err: unknown): boolean {
+  if (err instanceof ApiError) {
+    return err.status === 0 || err.status === 502 || err.status === 503 || err.status === 504;
+  }
+  if (err instanceof TypeError) return true;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+  return false;
 }
 
 export function getStoredToken(): string | null {
@@ -35,9 +48,29 @@ export function setStoredToken(token: string): void {
   window.localStorage.setItem(TOKEN_KEY, token);
 }
 
+export function getStoredUser(): AuthUser | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(USER_KEY);
+    return raw ? (JSON.parse(raw) as AuthUser) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredUser(user: AuthUser): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(USER_KEY, JSON.stringify(user));
+  } catch {
+    // Ignore quota errors
+  }
+}
+
 export function clearStoredToken(): void {
   if (typeof window === 'undefined') return;
   window.localStorage.removeItem(TOKEN_KEY);
+  window.localStorage.removeItem(USER_KEY);
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -50,11 +83,17 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     headers.Authorization = `Bearer ${token}`;
   }
 
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...init,
-    headers,
-    cache: 'no-store',
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      ...init,
+      headers,
+      cache: 'no-store',
+    });
+  } catch {
+    throw new ApiError('Server unreachable or offline.', 0);
+  }
+
   const json = await res.json().catch(() => ({}));
   if (res.status === 401) {
     clearStoredToken();
@@ -127,14 +166,33 @@ export const api = {
       body: JSON.stringify({ idToken }),
     });
     setStoredToken(data.accessToken);
+    setStoredUser(data.user);
     return data;
   },
-  getMe: () => request<AuthUser>('/auth/me'),
+  getMe: async () => {
+    const me = await request<AuthUser>('/auth/me');
+    setStoredUser(me);
+    return me;
+  },
   logout: () => clearStoredToken(),
 
   getLists: () => request<BajarList[]>('/lists'),
-  createList: (body: { name: string; description?: string; isPublic?: boolean }) =>
-    request<BajarList>('/lists', { method: 'POST', body: JSON.stringify(body) }),
+  getImportLibrary: (excludeListId?: string) =>
+    request<ImportLibraryResponse>(
+      `/lists/library${excludeListId ? `?excludeListId=${encodeURIComponent(excludeListId)}` : ''}`,
+    ),
+  createList: (body: {
+    name: string;
+    description?: string;
+    isPublic?: boolean;
+    importGroupIds?: string[];
+    importFoodIds?: string[];
+    importIngredientIds?: string[];
+  }) => request<BajarList & { imported?: ImportSummaryCounts }>('/lists', { method: 'POST', body: JSON.stringify(body) }),
+  importToList: (
+    id: string,
+    body: { groupIds?: string[]; foodIds?: string[]; ingredientIds?: string[] },
+  ) => request<ImportToListResponse>(`/lists/${id}/import`, { method: 'POST', body: JSON.stringify(body) }),
   updateList: (id: string, body: { name?: string; description?: string; isPublic?: boolean }) =>
     request<BajarList>(`/lists/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteList: (id: string) => request<{ deleted: boolean }>(`/lists/${id}`, { method: 'DELETE' }),
@@ -267,5 +325,9 @@ export const api = {
   ) => normalizeIngredient(await request<any>(`/ingredients/${id}`, { method: 'PATCH', body: JSON.stringify(body) })),
   updatePrice: async (id: string, body: { price: number; unit?: string; marketNote?: string }) =>
     normalizeIngredient(await request<any>(`/ingredients/${id}/price`, { method: 'PATCH', body: JSON.stringify(body) })),
+  deletePriceLog: async (ingredientId: string, logId: string) =>
+    normalizeIngredient(
+      await request<any>(`/ingredients/${ingredientId}/price-history/${logId}`, { method: 'DELETE' }),
+    ),
   deleteIngredient: (id: string) => request<{ deleted: boolean }>(`/ingredients/${id}`, { method: 'DELETE' }),
 };

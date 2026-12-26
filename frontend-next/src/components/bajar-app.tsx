@@ -1,10 +1,18 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Check, Copy, Globe, LogOut, Pencil, Plus, Search, Share2, Trash2, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowLeft, Check, Copy, Download, Globe, LogOut, Pencil, Plus, RefreshCw, Search, Settings, Share2, Trash2, WifiOff, X } from 'lucide-react';
+import { ConfirmDeleteDialog } from '@/components/confirm-delete-dialog';
 import { GoogleSignInButton } from '@/components/google-sign-in-button';
 import { ExploreView } from '@/components/explore-view';
 import { InfiniteScrollDock } from '@/components/infinite-scroll-dock';
+import {
+  OptionStrip,
+  type OptionsLayoutMode,
+  readSavedOptionsLayout,
+  saveOptionsLayout,
+} from '@/components/option-strip';
+import { PwaInstallButton } from '@/components/pwa-install-button';
 import { StarRatingSummary } from '@/components/star-rating';
 import { YoutubeRecipeField } from '@/components/youtube-recipe-field';
 import { YoutubeRecipePreview } from '@/components/youtube-recipe-preview';
@@ -12,14 +20,23 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Badge } from '@/components/ui/badge';
-import { ApiError, api, getStoredToken } from '@/lib/api';
+import { ApiError, api, getStoredToken, getStoredUser, isOfflineOrServerDown } from '@/lib/api';
+import {
+  CACHE_KEYS,
+  DEFAULT_LIBRARY_STALE_MS,
+  DEFAULT_LIST_STALE_MS,
+  clientCache,
+} from '@/lib/client-cache';
 import { formatPrice } from '@/lib/format';
-import type { AuthUser, BajarList, BajarTaxonomy, FoodItem, IngredientItem, TaxonomyType } from '@/lib/types';
+import { type SyncSnapshot, isLocalId, makeLocalId, offlineSync } from '@/lib/offline-sync';
+import { ListImportPicker } from '@/components/list-import-picker';
+import type { AuthUser, BajarList, BajarTaxonomy, FoodItem, ImportLibraryList, IngredientItem, PriceLog, TaxonomyType } from '@/lib/types';
 
 type DrawerMode =
   | null
   | 'list'
   | 'editList'
+  | 'importToList'
   | 'ingredient'
   | 'taxonomy'
   | 'food'
@@ -27,6 +44,19 @@ type DrawerMode =
   | 'assignFood'
   | 'shareFood'
   | 'itemDetail';
+
+type DeleteTarget =
+  | { kind: 'list'; list: BajarList }
+  | { kind: 'group'; group: BajarTaxonomy }
+  | { kind: 'food'; food: FoodItem }
+  | { kind: 'item'; item: IngredientItem }
+  | { kind: 'priceLog'; item: IngredientItem; log: PriceLog };
+
+interface ListCacheBundle {
+  taxonomies: BajarTaxonomy[];
+  foods: FoodItem[];
+  items: IngredientItem[];
+}
 
 const MY_PAGE_SIZE = 10;
 
@@ -45,7 +75,12 @@ export default function BajarApp() {
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  const [viewMode, setViewMode] = useState<'my' | 'explore'>('my');
+  const [viewMode, setViewMode] = useState<'my' | 'explore' | 'settings'>('my');
+  const [optionsLayout, setOptionsLayout] = useState<OptionsLayoutMode>('wrap');
+
+  useEffect(() => {
+    setOptionsLayout(readSavedOptionsLayout());
+  }, []);
   const [query, setQuery] = useState('');
   const [exploreQuery, setExploreQuery] = useState('');
   const [activeFilter, setActiveFilter] = useState<string>('ALL');
@@ -55,6 +90,10 @@ export default function BajarApp() {
   const [selectedItem, setSelectedItem] = useState<IngredientItem | null>(null);
   const [selectedFood, setSelectedFood] = useState<FoodItem | null>(null);
   const [selectedList, setSelectedList] = useState<BajarList | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
+  const [isOffline, setIsOffline] = useState(false);
+  const [syncState, setSyncState] = useState<SyncSnapshot>({ pendingCount: 0, syncing: false });
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
 
   // List create / edit form state
   const [listName, setListName] = useState('');
@@ -100,9 +139,89 @@ export default function BajarApp() {
   const [editIngTaxIds, setEditIngTaxIds] = useState<string[]>([]);
   const [editIngFoodIds, setEditIngFoodIds] = useState<string[]>([]);
 
+  const activeListIdRef = useRef<string>('');
+  const taxonomiesRef = useRef<BajarTaxonomy[]>([]);
+  const foodsRef = useRef<FoodItem[]>([]);
+  const itemsRef = useRef<IngredientItem[]>([]);
+  const filterByListRef = useRef<Record<string, string>>({});
+  const loadSeqRef = useRef(0);
+
+  const setListBundleState = useCallback((targetListId: string, bundle: ListCacheBundle, persist = true) => {
+    taxonomiesRef.current = bundle.taxonomies;
+    foodsRef.current = bundle.foods;
+    itemsRef.current = bundle.items;
+    setTaxonomies(bundle.taxonomies);
+    setFoods(bundle.foods);
+    setItems(bundle.items);
+    if (persist && targetListId) {
+      clientCache.set(CACHE_KEYS.listBundle(targetListId), bundle, DEFAULT_LIST_STALE_MS);
+    }
+  }, []);
+
+  const mutateItems = useCallback((updater: (prev: IngredientItem[]) => IngredientItem[]) => {
+    const next = updater(itemsRef.current);
+    itemsRef.current = next;
+    setItems(next);
+    const listId = activeListIdRef.current;
+    if (listId) {
+      clientCache.set<ListCacheBundle>(
+        CACHE_KEYS.listBundle(listId),
+        { taxonomies: taxonomiesRef.current, foods: foodsRef.current, items: next },
+        DEFAULT_LIST_STALE_MS,
+      );
+      clientCache.markStalePrefix('library:');
+      clientCache.markStalePrefix('explore:');
+      clientCache.markStalePrefix(CACHE_KEYS.lists);
+    }
+  }, []);
+
+  const mutateFoods = useCallback((updater: (prev: FoodItem[]) => FoodItem[]) => {
+    const next = updater(foodsRef.current);
+    foodsRef.current = next;
+    setFoods(next);
+    const listId = activeListIdRef.current;
+    if (listId) {
+      clientCache.set<ListCacheBundle>(
+        CACHE_KEYS.listBundle(listId),
+        { taxonomies: taxonomiesRef.current, foods: next, items: itemsRef.current },
+        DEFAULT_LIST_STALE_MS,
+      );
+      clientCache.markStalePrefix('library:');
+      clientCache.markStalePrefix('explore:foods:');
+      clientCache.markStalePrefix(CACHE_KEYS.lists);
+    }
+  }, []);
+
+  const mutateTaxonomies = useCallback((updater: (prev: BajarTaxonomy[]) => BajarTaxonomy[]) => {
+    const next = updater(taxonomiesRef.current);
+    taxonomiesRef.current = next;
+    setTaxonomies(next);
+    const listId = activeListIdRef.current;
+    if (listId) {
+      clientCache.set<ListCacheBundle>(
+        CACHE_KEYS.listBundle(listId),
+        { taxonomies: next, foods: foodsRef.current, items: itemsRef.current },
+        DEFAULT_LIST_STALE_MS,
+      );
+      clientCache.markStalePrefix('library:');
+      clientCache.markStalePrefix('explore:lists:');
+      clientCache.markStalePrefix(CACHE_KEYS.lists);
+    }
+  }, []);
+
   const handleSessionReset = useCallback((err?: unknown) => {
     if (err instanceof ApiError && err.status === 401) {
+      offlineSync.clearCurrentScope();
+      offlineSync.setScope(null);
+      clientCache.clearCurrentScope();
+      clientCache.setScope(null);
+      activeListIdRef.current = '';
       setUser(null);
+      setLists([]);
+      setActiveListId('');
+      taxonomiesRef.current = [];
+      foodsRef.current = [];
+      itemsRef.current = [];
       setTaxonomies([]);
       setFoods([]);
       setItems([]);
@@ -112,26 +231,91 @@ export default function BajarApp() {
     return false;
   }, []);
 
-  const loadAll = useCallback(
-    async (preferredListId?: string) => {
-      setLoading(true);
-      setError(null);
-      try {
-        const listData = await api.getLists();
-        setLists(listData);
-        const currentId =
-          preferredListId && listData.some((l) => l.id === preferredListId)
-            ? preferredListId
-            : activeListId && listData.some((l) => l.id === activeListId)
-              ? activeListId
-              : listData.find((l) => l.isDefault)?.id || listData[0]?.id || '';
+  const resolveTargetListId = (listData: BajarList[], preferredListId?: string) => {
+    if (preferredListId && listData.some((l) => l.id === preferredListId)) return preferredListId;
+    if (activeListIdRef.current && listData.some((l) => l.id === activeListIdRef.current)) {
+      return activeListIdRef.current;
+    }
+    return listData.find((l) => l.isDefault)?.id || listData[0]?.id || '';
+  };
 
-        setActiveListId(currentId);
-        if (!currentId) {
-          setTaxonomies([]);
-          setFoods([]);
-          setItems([]);
+  const loadAll = useCallback(
+    async (preferredListId?: string, options?: { force?: boolean; fromSync?: boolean }) => {
+      const force = Boolean(options?.force);
+      const hasPending = !options?.fromSync && offlineSync.getOutbox().length > 0;
+      const reqSeq = ++loadSeqRef.current;
+      setError(null);
+
+      const cachedLists = force && !hasPending ? null : clientCache.get<BajarList[]>(CACHE_KEYS.lists);
+      const cachedPrefId = preferredListId || activeListIdRef.current || clientCache.get<string>(CACHE_KEYS.activeListId)?.data || '';
+      const warmListId = cachedLists?.data?.length
+        ? resolveTargetListId(cachedLists.data, cachedPrefId)
+        : cachedPrefId;
+      const cachedBundle =
+        (!force || hasPending) && warmListId
+          ? clientCache.get<ListCacheBundle>(CACHE_KEYS.listBundle(warmListId))
+          : null;
+
+      if (cachedLists?.data?.length) {
+        setLists(cachedLists.data);
+      }
+
+      if (cachedBundle && warmListId) {
+        activeListIdRef.current = warmListId;
+        setActiveListId(warmListId);
+        setListBundleState(warmListId, cachedBundle.data, false);
+        setLoading(false);
+        if (hasPending || ((!cachedLists || !cachedLists.isStale) && !cachedBundle.isStale)) {
           return;
+        }
+      } else if (hasPending) {
+        if (warmListId) {
+          activeListIdRef.current = warmListId;
+          setActiveListId(warmListId);
+          setListBundleState(warmListId, { taxonomies: [], foods: [], items: [] }, false);
+        }
+        setLoading(false);
+        return;
+      } else {
+        setLoading(true);
+      }
+
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setIsOffline(true);
+        setLoading(false);
+        return;
+      }
+
+      try {
+        const listData =
+          cachedLists && !cachedLists.isStale && !force
+            ? cachedLists.data
+            : await api.getLists();
+        if (reqSeq !== loadSeqRef.current) return;
+
+        setIsOffline(false);
+        setLists(listData);
+        clientCache.set(CACHE_KEYS.lists, listData, DEFAULT_LIST_STALE_MS);
+
+        const currentId = resolveTargetListId(listData, preferredListId);
+        activeListIdRef.current = currentId;
+        setActiveListId(currentId);
+        if (currentId) {
+          clientCache.set(CACHE_KEYS.activeListId, currentId, 1000 * 60 * 60 * 24);
+        }
+
+        if (!currentId) {
+          setListBundleState('', { taxonomies: [], foods: [], items: [] }, false);
+          return;
+        }
+
+        const freshBundleHit = force
+          ? null
+          : clientCache.get<ListCacheBundle>(CACHE_KEYS.listBundle(currentId));
+        if (freshBundleHit) {
+          setListBundleState(currentId, freshBundleHit.data, false);
+          setLoading(false);
+          if (!freshBundleHit.isStale) return;
         }
 
         const [taxData, foodData, ingData] = await Promise.all([
@@ -139,19 +323,109 @@ export default function BajarApp() {
           api.getFoods(currentId),
           api.getIngredients(currentId),
         ]);
-        setTaxonomies(taxData);
-        setFoods(foodData);
-        setItems(ingData);
+        if (reqSeq !== loadSeqRef.current) return;
+
+        setListBundleState(currentId, { taxonomies: taxData, foods: foodData, items: ingData });
       } catch (err: any) {
-        if (!handleSessionReset(err)) {
+        if (reqSeq !== loadSeqRef.current) return;
+        if (isOfflineOrServerDown(err)) {
+          setIsOffline(true);
+          if (!cachedBundle) {
+            setError('Server unreachable and no offline data saved for this list yet.');
+          }
+          return;
+        }
+        if (!handleSessionReset(err) && !cachedBundle) {
           setError(err?.message || 'Unable to load your items. Check your connection and retry.');
         }
       } finally {
-        setLoading(false);
+        if (reqSeq === loadSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
-    [activeListId, handleSessionReset],
+    [handleSessionReset, setListBundleState],
   );
+
+  const syncNow = useCallback(async () => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setIsOffline(true);
+      return;
+    }
+    try {
+      const res = await offlineSync.flush();
+      if (res.offlineHalted) {
+        setIsOffline(true);
+        return;
+      }
+      setIsOffline(false);
+      if (res.syncedCount > 0 || res.failedCount > 0) {
+        const resolvedActiveId = activeListIdRef.current
+          ? offlineSync.resolveId(activeListIdRef.current)
+          : undefined;
+        setActiveFilter((prev) => offlineSync.resolveId(prev));
+        await loadAll(resolvedActiveId, { force: true, fromSync: true });
+
+        if (res.warnings.length > 0) {
+          setSyncNotice(
+            `Synced ${res.syncedCount} change(s); ${res.failedCount} skipped (${res.warnings[0]}).`,
+          );
+        } else if (res.syncedCount > 0) {
+          setSyncNotice(
+            `Synced ${res.syncedCount} offline ${res.syncedCount === 1 ? 'change' : 'changes'} to server.`,
+          );
+        }
+      }
+    } catch (err: any) {
+      handleSessionReset(err);
+    }
+  }, [handleSessionReset, loadAll]);
+
+  useEffect(() => {
+    return offlineSync.subscribe(setSyncState);
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setIsOffline(true);
+    }
+
+    const onOnline = () => {
+      setIsOffline(false);
+      void syncNow();
+    };
+    const onOffline = () => {
+      setIsOffline(true);
+    };
+    const onResume = () => {
+      if (document.visibilityState === 'visible' && offlineSync.getOutbox().length > 0) {
+        void syncNow();
+      }
+    };
+
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('focus', onResume);
+    document.addEventListener('visibilitychange', onResume);
+
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('focus', onResume);
+      document.removeEventListener('visibilitychange', onResume);
+    };
+  }, [user, syncNow]);
+
+  useEffect(() => {
+    if (!user || syncState.pendingCount === 0) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void syncNow();
+      }
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [user, syncState.pendingCount, syncNow]);
 
   useEffect(() => {
     const token = getStoredToken();
@@ -159,28 +433,59 @@ export default function BajarApp() {
       setAuthChecking(false);
       return;
     }
+
+    const cachedUser = getStoredUser();
+    if (cachedUser) {
+      clientCache.setScope(cachedUser.id);
+      offlineSync.setScope(cachedUser.id);
+      setUser(cachedUser);
+      setAuthChecking(false);
+      void loadAll();
+    }
+
     api
       .getMe()
-      .then((me) => {
+      .then(async (me) => {
+        clientCache.setScope(me.id);
+        offlineSync.setScope(me.id);
         setUser(me);
-        return loadAll();
+        setIsOffline(false);
+        if (offlineSync.getOutbox().length > 0) {
+          await syncNow();
+        } else {
+          await loadAll();
+        }
       })
-      .catch(() => {
+      .catch((err) => {
+        if (isOfflineOrServerDown(err)) {
+          setIsOffline(true);
+          if (!cachedUser) {
+            setAuthError('Server is offline. Connect once to initialize your offline session.');
+          }
+          return;
+        }
+        offlineSync.clearCurrentScope();
+        offlineSync.setScope(null);
+        clientCache.clearCurrentScope();
+        clientCache.setScope(null);
         api.logout();
         setUser(null);
       })
       .finally(() => {
         setAuthChecking(false);
       });
-  }, [loadAll]);
+  }, [loadAll, syncNow]);
 
   const handleGoogleCredential = async (idToken: string) => {
     setAuthSubmitting(true);
     setAuthError(null);
     try {
       const res = await api.loginWithGoogle(idToken);
+      clientCache.setScope(res.user.id);
+      offlineSync.setScope(res.user.id);
       setUser(res.user);
-      await loadAll();
+      setIsOffline(false);
+      await loadAll(undefined, { force: true });
     } catch (err: any) {
       setAuthError(err?.message || 'Google sign-in failed. Try again.');
     } finally {
@@ -189,10 +494,20 @@ export default function BajarApp() {
   };
 
   const handleLogout = () => {
+    offlineSync.clearCurrentScope();
+    offlineSync.setScope(null);
+    clientCache.clearCurrentScope();
+    clientCache.setScope(null);
     api.logout();
+    activeListIdRef.current = '';
     setUser(null);
+    setIsOffline(false);
+    setSyncNotice(null);
     setLists([]);
     setActiveListId('');
+    taxonomiesRef.current = [];
+    foodsRef.current = [];
+    itemsRef.current = [];
     setTaxonomies([]);
     setFoods([]);
     setItems([]);
@@ -205,6 +520,10 @@ export default function BajarApp() {
 
   const activeList = useMemo(() => lists.find((l) => l.id === activeListId) || null, [lists, activeListId]);
   const activeFood = useMemo(() => foods.find((f) => f.id === activeFilter) || null, [foods, activeFilter]);
+  const activeGroup = useMemo(
+    () => taxonomies.find((t) => !t.isGeneral && t.id === activeFilter) || null,
+    [taxonomies, activeFilter],
+  );
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -262,6 +581,135 @@ export default function BajarApp() {
     },
     [handleSessionReset],
   );
+
+  const [importLibrary, setImportLibrary] = useState<ImportLibraryList[]>([]);
+  const [importLoading, setImportLoading] = useState(false);
+  const [importGroupIds, setImportGroupIds] = useState<string[]>([]);
+  const [importFoodIds, setImportFoodIds] = useState<string[]>([]);
+  const [importIngredientIds, setImportIngredientIds] = useState<string[]>([]);
+  const [importStatusMessage, setImportStatusMessage] = useState<string | null>(null);
+
+  const loadImportLibrary = useCallback(
+    async (excludeListId?: string) => {
+      const cacheKey = CACHE_KEYS.library(excludeListId);
+      const cached = clientCache.get<ImportLibraryList[]>(cacheKey);
+      if (cached) {
+        setImportLibrary(cached.data);
+        setImportLoading(false);
+        if (!cached.isStale || offlineSync.getOutbox().length > 0) return;
+      } else {
+        setImportLoading(true);
+      }
+
+      const buildOfflineLibrary = (): ImportLibraryList[] => {
+        const cachedAllLib = clientCache.get<ImportLibraryList[]>(CACHE_KEYS.library());
+        if (cachedAllLib?.data?.length) {
+          return excludeListId ? cachedAllLib.data.filter((l) => l.id !== excludeListId) : cachedAllLib.data;
+        }
+        const cachedLists = clientCache.get<BajarList[]>(CACHE_KEYS.lists)?.data || [];
+        return cachedLists
+          .filter((l) => l.id !== excludeListId)
+          .map((l) => {
+            const bundle = clientCache.get<ListCacheBundle>(CACHE_KEYS.listBundle(l.id))?.data;
+            return {
+              id: l.id,
+              name: l.name,
+              isDefault: l.isDefault,
+              groups: (bundle?.taxonomies || []).map((t) => ({
+                id: t.id,
+                type: t.type,
+                name: t.name,
+                slug: t.slug,
+                isGeneral: Boolean(t.isGeneral),
+                itemCount: 0,
+              })),
+              foods: (bundle?.foods || []).map((f) => ({
+                id: f.id,
+                name: f.name,
+                notes: f.notes,
+                exploreCategory: f.exploreCategory,
+                taxonomyName: null,
+                itemCount: f.ingredientIds.length,
+              })),
+              items: (bundle?.items || [])
+                .filter((i) => !i.scopedFoodId)
+                .map((i) => ({
+                  id: i.id,
+                  name: i.name,
+                  brand: i.brand,
+                  qualityNote: i.qualityNote,
+                  defaultQty: i.defaultQty,
+                  unit: i.unit,
+                  lastPrice: i.lastPrice,
+                  priceUnit: i.priceUnit,
+                  isGeneral: i.isGeneral,
+                  groupNames: [],
+                  foodNames: [],
+                })),
+            };
+          });
+      };
+
+      if (isOffline || (typeof navigator !== 'undefined' && navigator.onLine === false) || offlineSync.getOutbox().length > 0) {
+        if (!cached) {
+          setImportLibrary(buildOfflineLibrary());
+        }
+        setImportLoading(false);
+        return;
+      }
+
+      try {
+        const data = await api.getImportLibrary(excludeListId);
+        const listData = data.lists || [];
+        setImportLibrary(listData);
+        clientCache.set(cacheKey, listData, DEFAULT_LIBRARY_STALE_MS);
+      } catch (err: any) {
+        if (isOfflineOrServerDown(err)) {
+          setIsOffline(true);
+          if (!cached) {
+            setImportLibrary(buildOfflineLibrary());
+          }
+        } else if (!cached) {
+          handleActionError(err, 'Could not load items from your other lists.');
+        }
+      } finally {
+        setImportLoading(false);
+      }
+    },
+    [handleActionError, isOffline],
+  );
+
+  const openCreateListWithImport = () => {
+    setListName('');
+    setListDescription('');
+    setListIsPublic(false);
+    setSelectedList(null);
+    setImportGroupIds([]);
+    setImportFoodIds([]);
+    setImportIngredientIds([]);
+    setDrawerMode('list');
+    void loadImportLibrary();
+  };
+
+  const openImportToActiveList = () => {
+    if (!activeListId) return;
+    setImportGroupIds([]);
+    setImportFoodIds([]);
+    setImportIngredientIds([]);
+    setDrawerMode('importToList');
+    void loadImportLibrary(activeListId);
+  };
+
+  const formatImportSummary = (imported?: { groups: number; foods: number; items: number }) => {
+    if (!imported) return null;
+    const parts: string[] = [];
+    if (imported.items > 0) parts.push(`${imported.items} ${imported.items === 1 ? 'item' : 'items'}`);
+    if (imported.foods > 0) parts.push(`${imported.foods} ${imported.foods === 1 ? 'food' : 'foods'}`);
+    if (imported.groups > 0) parts.push(`${imported.groups} ${imported.groups === 1 ? 'group' : 'groups'}`);
+    return parts.length > 0 ? `Imported ${parts.join(', ')}.` : null;
+  };
+
+  const totalImportSelected = importGroupIds.length + importFoodIds.length + importIngredientIds.length;
 
   const openCreateIngredient = (preselectedFoodId?: string) => {
     setIngName('');
@@ -341,7 +789,7 @@ export default function BajarApp() {
 
   const syncFoodLinksInItems = (foodId: string, ingredientIds: string[]) => {
     const idSet = new Set(ingredientIds);
-    setItems((prev) =>
+    mutateItems((prev) =>
       prev.map((item) => {
         const hasFood = item.foodIds.includes(foodId);
         const shouldHave = idSet.has(item.id);
@@ -371,28 +819,226 @@ export default function BajarApp() {
 
   const handleSelectList = async (listId: string) => {
     if (listId === activeListId) return;
-    setActiveFilter('ALL');
+    if (activeListId) {
+      filterByListRef.current[activeListId] = activeFilter;
+    }
+    setImportStatusMessage(null);
+    setActiveFilter(filterByListRef.current[listId] || 'ALL');
     setQuery('');
     await loadAll(listId);
+  };
+
+  const shouldQueueOffline = (targetId?: string) =>
+    isOffline ||
+    (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+    offlineSync.getOutbox().length > 0 ||
+    isLocalId(targetId);
+
+  const applyOfflineImportIntoBundle = (
+    targetListId: string,
+    existingBundle: ListCacheBundle,
+    groupIds: string[],
+    foodIds: string[],
+    ingredientIds: string[],
+  ): ListCacheBundle => {
+    const sourceLib = importLibrary.length > 0 ? importLibrary : clientCache.get<ImportLibraryList[]>(CACHE_KEYS.library())?.data || [];
+    const nextTax = [...existingBundle.taxonomies];
+    const nextFoods = [...existingBundle.foods];
+    const nextItems = [...existingBundle.items];
+    const taxIdSet = new Set(groupIds);
+    const foodIdSet = new Set(foodIds);
+    const ingIdSet = new Set(ingredientIds);
+
+    for (const srcList of sourceLib) {
+      for (const g of srcList.groups) {
+        if (!taxIdSet.has(g.id)) continue;
+        if (!nextTax.some((t) => t.slug === g.slug && t.type === g.type)) {
+          nextTax.push({
+            id: makeLocalId('tax'),
+            listId: targetListId,
+            type: g.type,
+            name: g.name,
+            slug: g.slug,
+            isGeneral: g.isGeneral,
+          });
+        }
+      }
+      for (const f of srcList.foods) {
+        if (!foodIdSet.has(f.id)) continue;
+        if (!nextFoods.some((existing) => existing.name.toLowerCase() === f.name.toLowerCase())) {
+          nextFoods.push({
+            id: makeLocalId('food'),
+            listId: targetListId,
+            name: f.name,
+            notes: f.notes,
+            youtubeUrls: [],
+            exploreCategory: f.exploreCategory,
+            ingredientIds: [],
+          });
+        }
+      }
+      for (const item of srcList.items) {
+        if (!ingIdSet.has(item.id)) continue;
+        if (
+          !nextItems.some(
+            (existing) =>
+              existing.name.toLowerCase() === item.name.toLowerCase() &&
+              (existing.brand || null) === (item.brand || null),
+          )
+        ) {
+          nextItems.unshift({
+            id: makeLocalId('ing'),
+            listId: targetListId,
+            name: item.name,
+            brand: item.brand,
+            qualityNote: item.qualityNote,
+            defaultQty: item.defaultQty,
+            unit: item.unit,
+            lastPrice: item.lastPrice,
+            priceUnit: item.priceUnit,
+            isGeneral: item.isGeneral,
+            taxonomyIds: [],
+            foodIds: [],
+            priceHistory: [],
+          });
+        }
+      }
+    }
+
+    return { taxonomies: nextTax, foods: nextFoods, items: nextItems };
   };
 
   const handleCreateList = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!listName.trim()) return;
-    setSubmitting(true);
-    setError(null);
-    try {
-      const created = await api.createList({
-        name: listName.trim(),
-        description: listDescription.trim() || undefined,
-        isPublic: listIsPublic,
-      });
+    const payload = {
+      name: listName.trim(),
+      description: listDescription.trim() || undefined,
+      isPublic: listIsPublic,
+      importGroupIds: importGroupIds.length > 0 ? importGroupIds : undefined,
+      importFoodIds: importFoodIds.length > 0 ? importFoodIds : undefined,
+      importIngredientIds: importIngredientIds.length > 0 ? importIngredientIds : undefined,
+    };
+
+    const runOffline = () => {
+      const tempId = makeLocalId('list');
+      const localBundle = applyOfflineImportIntoBundle(
+        tempId,
+        { taxonomies: [], foods: [], items: [] },
+        importGroupIds,
+        importFoodIds,
+        importIngredientIds,
+      );
+      const localList: BajarList = {
+        id: tempId,
+        name: payload.name,
+        description: payload.description || null,
+        isDefault: false,
+        isPublic: Boolean(payload.isPublic),
+        itemCount: localBundle.items.length,
+        foodCount: localBundle.foods.length,
+        groupCount: localBundle.taxonomies.length,
+      };
+      const nextLists = [...lists, localList];
+      setLists(nextLists);
+      clientCache.set(CACHE_KEYS.lists, nextLists, DEFAULT_LIST_STALE_MS);
+      activeListIdRef.current = tempId;
+      setActiveListId(tempId);
+      clientCache.set(CACHE_KEYS.activeListId, tempId, 1000 * 60 * 60 * 24);
+      setListBundleState(tempId, localBundle);
+      offlineSync.enqueue({ kind: 'createList', tempId, payload });
+      setImportStatusMessage('Created list locally. It will sync automatically when reconnected.');
       setActiveFilter('ALL');
       setViewMode('my');
       setDrawerMode(null);
-      await loadAll(created.id);
+    };
+
+    setSubmitting(true);
+    setError(null);
+    try {
+      if (shouldQueueOffline()) {
+        runOffline();
+        return;
+      }
+      const created = await api.createList(payload);
+      setIsOffline(false);
+      clientCache.markStalePrefix(CACHE_KEYS.lists);
+      clientCache.markStalePrefix('library:');
+      if (listIsPublic) clientCache.markStalePrefix('explore:lists:');
+      setImportStatusMessage(formatImportSummary(created.imported));
+      setActiveFilter('ALL');
+      setViewMode('my');
+      setDrawerMode(null);
+      await loadAll(created.id, { force: true });
     } catch (err: any) {
-      handleActionError(err, 'Could not create list. Try again.');
+      if (isOfflineOrServerDown(err)) {
+        setIsOffline(true);
+        runOffline();
+      } else {
+        handleActionError(err, 'Could not create list. Try again.');
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleImportToList = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeListId) return;
+    if (importGroupIds.length === 0 && importFoodIds.length === 0 && importIngredientIds.length === 0) {
+      return;
+    }
+
+    const payload = {
+      groupIds: importGroupIds,
+      foodIds: importFoodIds,
+      ingredientIds: importIngredientIds,
+    };
+
+    const runOffline = () => {
+      const updatedBundle = applyOfflineImportIntoBundle(
+        activeListId,
+        {
+          taxonomies: taxonomiesRef.current,
+          foods: foodsRef.current,
+          items: itemsRef.current,
+        },
+        importGroupIds,
+        importFoodIds,
+        importIngredientIds,
+      );
+      setListBundleState(activeListId, updatedBundle);
+      offlineSync.enqueue({ kind: 'importToList', listId: activeListId, payload });
+      setImportStatusMessage('Imported locally. Full links will sync when reconnected.');
+      setDrawerMode(null);
+    };
+
+    setSubmitting(true);
+    setError(null);
+    try {
+      if (shouldQueueOffline(activeListId)) {
+        runOffline();
+        return;
+      }
+      const res = await api.importToList(activeListId, payload);
+      setIsOffline(false);
+      clientCache.markStalePrefix(`list:${activeListId}`);
+      clientCache.markStalePrefix(CACHE_KEYS.lists);
+      clientCache.markStalePrefix('library:');
+      clientCache.markStalePrefix('explore:lists:');
+      setImportStatusMessage(
+        formatImportSummary(res.imported) ||
+          'Selected items, foods, and groups are already present in this list.',
+      );
+      setDrawerMode(null);
+      await loadAll(activeListId, { force: true });
+    } catch (err: any) {
+      if (isOfflineOrServerDown(err)) {
+        setIsOffline(true);
+        runOffline();
+      } else {
+        handleActionError(err, 'Could not import selected entries into this list.');
+      }
     } finally {
       setSubmitting(false);
     }
@@ -401,35 +1047,104 @@ export default function BajarApp() {
   const handleUpdateList = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedList || !listName.trim()) return;
+    const payload = {
+      name: listName.trim(),
+      description: listDescription.trim(),
+      isPublic: listIsPublic,
+    };
+
+    const runOffline = () => {
+      setLists((prev) => {
+        const next = prev.map((l) =>
+          l.id === selectedList.id
+            ? { ...l, name: payload.name, description: payload.description || null, isPublic: payload.isPublic }
+            : l,
+        );
+        clientCache.set(CACHE_KEYS.lists, next, DEFAULT_LIST_STALE_MS);
+        return next;
+      });
+      offlineSync.enqueue({ kind: 'updateList', listId: selectedList.id, payload });
+      setDrawerMode(null);
+    };
+
     setSubmitting(true);
     setError(null);
     try {
-      const updated = await api.updateList(selectedList.id, {
-        name: listName.trim(),
-        description: listDescription.trim(),
-        isPublic: listIsPublic,
+      if (shouldQueueOffline(selectedList.id)) {
+        runOffline();
+        return;
+      }
+      const updated = await api.updateList(selectedList.id, payload);
+      setIsOffline(false);
+      setLists((prev) => {
+        const next = prev.map((l) => (l.id === updated.id ? updated : l));
+        clientCache.set(CACHE_KEYS.lists, next, DEFAULT_LIST_STALE_MS);
+        return next;
       });
-      setLists((prev) => prev.map((l) => (l.id === updated.id ? updated : l)));
+      clientCache.markStalePrefix('library:');
+      clientCache.markStalePrefix('explore:lists:');
       setDrawerMode(null);
     } catch (err: any) {
-      handleActionError(err, 'Could not update list. Try again.');
+      if (isOfflineOrServerDown(err)) {
+        setIsOffline(true);
+        runOffline();
+      } else {
+        handleActionError(err, 'Could not update list. Try again.');
+      }
     } finally {
       setSubmitting(false);
     }
   };
 
   const handleDeleteList = async (listId: string) => {
+    const runOffline = () => {
+      const remaining = lists.filter((l) => l.id !== listId);
+      setLists(remaining);
+      clientCache.set(CACHE_KEYS.lists, remaining, DEFAULT_LIST_STALE_MS);
+      clientCache.remove(CACHE_KEYS.listBundle(listId));
+      delete filterByListRef.current[listId];
+      offlineSync.enqueue({ kind: 'deleteList', listId });
+      setDrawerMode(null);
+      setSelectedList(null);
+      setActiveFilter('ALL');
+      const fallback =
+        remaining.find((l) => l.isDefault)?.id || remaining[0]?.id || '';
+      activeListIdRef.current = fallback;
+      setActiveListId(fallback);
+      if (fallback) {
+        const cached = clientCache.get<ListCacheBundle>(CACHE_KEYS.listBundle(fallback));
+        setListBundleState(fallback, cached?.data || { taxonomies: [], foods: [], items: [] }, false);
+      } else {
+        setListBundleState('', { taxonomies: [], foods: [], items: [] }, false);
+      }
+    };
+
     setSubmitting(true);
     setError(null);
     try {
+      if (shouldQueueOffline(listId)) {
+        runOffline();
+        return;
+      }
       await api.deleteList(listId);
+      setIsOffline(false);
+      clientCache.remove(CACHE_KEYS.listBundle(listId));
+      clientCache.markStalePrefix(CACHE_KEYS.lists);
+      clientCache.markStalePrefix('library:');
+      clientCache.markStalePrefix('explore:lists:');
+      delete filterByListRef.current[listId];
       setDrawerMode(null);
       setSelectedList(null);
       setActiveFilter('ALL');
       const fallback = lists.find((l) => l.isDefault)?.id || lists.find((l) => l.id !== listId)?.id;
-      await loadAll(fallback);
+      await loadAll(fallback, { force: true });
     } catch (err: any) {
-      handleActionError(err, 'Could not delete list. Try again.');
+      if (isOfflineOrServerDown(err)) {
+        setIsOffline(true);
+        runOffline();
+      } else {
+        handleActionError(err, 'Could not delete list. Try again.');
+      }
     } finally {
       setSubmitting(false);
     }
@@ -438,25 +1153,66 @@ export default function BajarApp() {
   const handleCreateIngredient = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!ingName.trim()) return;
+    const payload = {
+      name: ingName.trim(),
+      brand: ingBrand.trim() || undefined,
+      qualityNote: ingNote.trim() || undefined,
+      defaultQty: ingQty ? Number(ingQty) : undefined,
+      unit: ingUnit.trim() || undefined,
+      lastPrice: ingPrice ? Number(ingPrice) : undefined,
+      isGeneral: ingGeneral,
+      taxonomyIds: ingTaxIds,
+      foodIds: ingFoodIds,
+      listId: activeListId || undefined,
+    };
+
+    const runOffline = () => {
+      const tempId = makeLocalId('ing');
+      const today = new Date().toISOString().slice(0, 10);
+      const localItem: IngredientItem = {
+        id: tempId,
+        listId: payload.listId || null,
+        scopedFoodId: null,
+        name: payload.name,
+        brand: payload.brand || null,
+        qualityNote: payload.qualityNote || null,
+        defaultQty: payload.defaultQty ?? null,
+        unit: payload.unit || null,
+        lastPrice: payload.lastPrice ?? null,
+        minPrice: null,
+        maxPrice: null,
+        priceUnit: payload.unit || null,
+        isGeneral: payload.isGeneral,
+        taxonomyIds: payload.taxonomyIds,
+        foodIds: payload.foodIds,
+        priceHistory:
+          payload.lastPrice != null
+            ? [{ id: `local_pl_${Date.now()}`, price: payload.lastPrice, unit: payload.unit || null, recordedAt: today }]
+            : [],
+      };
+      mutateItems((prev) => [localItem, ...prev]);
+      offlineSync.enqueue({ kind: 'createIngredient', tempId, payload });
+      setDrawerMode(null);
+    };
+
     setSubmitting(true);
     setError(null);
     try {
-      const created = await api.createIngredient({
-        name: ingName.trim(),
-        brand: ingBrand.trim() || undefined,
-        qualityNote: ingNote.trim() || undefined,
-        defaultQty: ingQty ? Number(ingQty) : undefined,
-        unit: ingUnit.trim() || undefined,
-        lastPrice: ingPrice ? Number(ingPrice) : undefined,
-        isGeneral: ingGeneral,
-        taxonomyIds: ingTaxIds,
-        foodIds: ingFoodIds,
-        listId: activeListId || undefined,
-      });
-      setItems((prev) => [created, ...prev]);
+      if (shouldQueueOffline(activeListId) || ingTaxIds.some(isLocalId) || ingFoodIds.some(isLocalId)) {
+        runOffline();
+        return;
+      }
+      const created = await api.createIngredient(payload);
+      setIsOffline(false);
+      mutateItems((prev) => [created, ...prev]);
       setDrawerMode(null);
     } catch (err: any) {
-      handleActionError(err, 'Could not save ingredient. Check your input and try again.');
+      if (isOfflineOrServerDown(err)) {
+        setIsOffline(true);
+        runOffline();
+      } else {
+        handleActionError(err, 'Could not save ingredient. Check your input and try again.');
+      }
     } finally {
       setSubmitting(false);
     }
@@ -465,19 +1221,48 @@ export default function BajarApp() {
   const handleCreateTaxonomy = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!taxName.trim()) return;
+    const payload = {
+      type: taxType,
+      name: taxName.trim(),
+      listId: activeListId || undefined,
+    };
+
+    const runOffline = () => {
+      const tempId = makeLocalId('tax');
+      const slug = payload.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || `group-${Date.now()}`;
+      const localTax: BajarTaxonomy = {
+        id: tempId,
+        listId: payload.listId || null,
+        type: payload.type,
+        name: payload.name,
+        slug,
+        isGeneral: false,
+      };
+      mutateTaxonomies((prev) => [...prev, localTax]);
+      offlineSync.enqueue({ kind: 'createTaxonomy', tempId, payload });
+      setTaxName('');
+      setDrawerMode(null);
+    };
+
     setSubmitting(true);
     setError(null);
     try {
-      const created = await api.createTaxonomy({
-        type: taxType,
-        name: taxName.trim(),
-        listId: activeListId || undefined,
-      });
-      setTaxonomies((prev) => [...prev, created]);
+      if (shouldQueueOffline(activeListId)) {
+        runOffline();
+        return;
+      }
+      const created = await api.createTaxonomy(payload);
+      setIsOffline(false);
+      mutateTaxonomies((prev) => [...prev, created]);
       setTaxName('');
       setDrawerMode(null);
     } catch (err: any) {
-      handleActionError(err, 'Could not create group. Try another name.');
+      if (isOfflineOrServerDown(err)) {
+        setIsOffline(true);
+        runOffline();
+      } else {
+        handleActionError(err, 'Could not create group. Try another name.');
+      }
     } finally {
       setSubmitting(false);
     }
@@ -486,26 +1271,63 @@ export default function BajarApp() {
   const handleCreateFood = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!foodName.trim()) return;
+    const payload = {
+      name: foodName.trim(),
+      notes: foodNotes.trim() || undefined,
+      youtubeUrls: foodYoutubeUrls,
+      taxonomyId: foodTaxId || undefined,
+      isPublic: foodIsPublic,
+      exploreCategory: foodIsPublic ? foodExploreCategory.trim() || undefined : undefined,
+      ingredientIds: foodAssignIds,
+      listId: activeListId || undefined,
+    };
+
+    const runOffline = () => {
+      const tempId = makeLocalId('food');
+      const localFood: FoodItem = {
+        id: tempId,
+        listId: payload.listId || null,
+        name: payload.name,
+        notes: payload.notes || null,
+        youtubeUrls: payload.youtubeUrls || [],
+        taxonomyId: payload.taxonomyId || null,
+        isPublic: Boolean(payload.isPublic),
+        exploreCategory: payload.exploreCategory || null,
+        ingredientIds: payload.ingredientIds || [],
+      };
+      mutateFoods((prev) => [...prev, localFood]);
+      syncFoodLinksInItems(tempId, localFood.ingredientIds);
+      offlineSync.enqueue({ kind: 'createFood', tempId, payload });
+      setViewMode('my');
+      setActiveFilter(tempId);
+      setDrawerMode(null);
+    };
+
     setSubmitting(true);
     setError(null);
     try {
-      const created = await api.createFood({
-        name: foodName.trim(),
-        notes: foodNotes.trim() || undefined,
-        youtubeUrls: foodYoutubeUrls,
-        taxonomyId: foodTaxId || undefined,
-        isPublic: foodIsPublic,
-        exploreCategory: foodIsPublic ? foodExploreCategory.trim() || undefined : undefined,
-        ingredientIds: foodAssignIds,
-        listId: activeListId || undefined,
-      });
-      setFoods((prev) => [...prev, created]);
+      if (
+        shouldQueueOffline(activeListId) ||
+        isLocalId(foodTaxId) ||
+        foodAssignIds.some(isLocalId)
+      ) {
+        runOffline();
+        return;
+      }
+      const created = await api.createFood(payload);
+      setIsOffline(false);
+      mutateFoods((prev) => [...prev, created]);
       syncFoodLinksInItems(created.id, created.ingredientIds);
       setViewMode('my');
       setActiveFilter(created.id);
       setDrawerMode(null);
     } catch (err: any) {
-      handleActionError(err, 'Could not save food. Try again.');
+      if (isOfflineOrServerDown(err)) {
+        setIsOffline(true);
+        runOffline();
+      } else {
+        handleActionError(err, 'Could not save food. Try again.');
+      }
     } finally {
       setSubmitting(false);
     }
@@ -514,21 +1336,53 @@ export default function BajarApp() {
   const handleUpdateFood = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedFood || !foodName.trim()) return;
+    const payload = {
+      name: foodName.trim(),
+      notes: foodNotes.trim(),
+      youtubeUrls: foodYoutubeUrls,
+      taxonomyId: foodTaxId ? foodTaxId : null,
+      isPublic: foodIsPublic,
+      exploreCategory: foodIsPublic ? foodExploreCategory.trim() || null : null,
+    };
+
+    const runOffline = () => {
+      mutateFoods((prev) =>
+        prev.map((f) =>
+          f.id === selectedFood.id
+            ? {
+                ...f,
+                name: payload.name,
+                notes: payload.notes || null,
+                youtubeUrls: payload.youtubeUrls,
+                taxonomyId: payload.taxonomyId,
+                isPublic: payload.isPublic,
+                exploreCategory: payload.exploreCategory,
+              }
+            : f,
+        ),
+      );
+      offlineSync.enqueue({ kind: 'updateFood', foodId: selectedFood.id, payload });
+      setDrawerMode(null);
+    };
+
     setSubmitting(true);
     setError(null);
     try {
-      const updated = await api.updateFood(selectedFood.id, {
-        name: foodName.trim(),
-        notes: foodNotes.trim(),
-        youtubeUrls: foodYoutubeUrls,
-        taxonomyId: foodTaxId ? foodTaxId : null,
-        isPublic: foodIsPublic,
-        exploreCategory: foodIsPublic ? foodExploreCategory.trim() || null : null,
-      });
-      setFoods((prev) => prev.map((f) => (f.id === updated.id ? updated : f)));
+      if (shouldQueueOffline(selectedFood.id) || isLocalId(foodTaxId)) {
+        runOffline();
+        return;
+      }
+      const updated = await api.updateFood(selectedFood.id, payload);
+      setIsOffline(false);
+      mutateFoods((prev) => prev.map((f) => (f.id === updated.id ? updated : f)));
       setDrawerMode(null);
     } catch (err: any) {
-      handleActionError(err, 'Could not update food. Try again.');
+      if (isOfflineOrServerDown(err)) {
+        setIsOffline(true);
+        runOffline();
+      } else {
+        handleActionError(err, 'Could not update food. Try again.');
+      }
     } finally {
       setSubmitting(false);
     }
@@ -537,32 +1391,80 @@ export default function BajarApp() {
   const handleSaveFoodAssignments = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedFood) return;
+    const payload = { ingredientIds: foodAssignIds };
+
+    const runOffline = () => {
+      mutateFoods((prev) =>
+        prev.map((f) => (f.id === selectedFood.id ? { ...f, ingredientIds: foodAssignIds } : f)),
+      );
+      syncFoodLinksInItems(selectedFood.id, foodAssignIds);
+      offlineSync.enqueue({ kind: 'updateFood', foodId: selectedFood.id, payload });
+      setDrawerMode(null);
+    };
+
     setSubmitting(true);
     setError(null);
     try {
-      const updated = await api.updateFood(selectedFood.id, { ingredientIds: foodAssignIds });
-      setFoods((prev) => prev.map((f) => (f.id === updated.id ? updated : f)));
+      if (shouldQueueOffline(selectedFood.id) || foodAssignIds.some(isLocalId)) {
+        runOffline();
+        return;
+      }
+      const updated = await api.updateFood(selectedFood.id, payload);
+      setIsOffline(false);
+      mutateFoods((prev) => prev.map((f) => (f.id === updated.id ? updated : f)));
       syncFoodLinksInItems(updated.id, foodAssignIds);
       setDrawerMode(null);
     } catch (err: any) {
-      handleActionError(err, 'Could not update food items. Try again.');
+      if (isOfflineOrServerDown(err)) {
+        setIsOffline(true);
+        runOffline();
+      } else {
+        handleActionError(err, 'Could not update food items. Try again.');
+      }
     } finally {
       setSubmitting(false);
     }
   };
 
   const handleDeleteFood = async (foodId: string) => {
+    const runOffline = () => {
+      mutateFoods((prev) => prev.filter((f) => f.id !== foodId));
+      mutateItems((prev) =>
+        prev
+          .filter((item) => item.scopedFoodId !== foodId)
+          .map((item) => ({ ...item, foodIds: item.foodIds.filter((id) => id !== foodId) })),
+      );
+      if (activeFilter === foodId) setActiveFilter('ALL');
+      offlineSync.enqueue({ kind: 'deleteFood', foodId });
+      setSelectedFood(null);
+      setDrawerMode(null);
+    };
+
     setSubmitting(true);
     setError(null);
     try {
+      if (shouldQueueOffline(foodId)) {
+        runOffline();
+        return;
+      }
       await api.deleteFood(foodId);
-      setFoods((prev) => prev.filter((f) => f.id !== foodId));
-      setItems((prev) => prev.map((item) => ({ ...item, foodIds: item.foodIds.filter((id) => id !== foodId) })));
+      setIsOffline(false);
+      mutateFoods((prev) => prev.filter((f) => f.id !== foodId));
+      mutateItems((prev) =>
+        prev
+          .filter((item) => item.scopedFoodId !== foodId)
+          .map((item) => ({ ...item, foodIds: item.foodIds.filter((id) => id !== foodId) })),
+      );
       if (activeFilter === foodId) setActiveFilter('ALL');
       setSelectedFood(null);
       setDrawerMode(null);
     } catch (err: any) {
-      handleActionError(err, 'Could not delete food. Try again.');
+      if (isOfflineOrServerDown(err)) {
+        setIsOffline(true);
+        runOffline();
+      } else {
+        handleActionError(err, 'Could not delete food. Try again.');
+      }
     } finally {
       setSubmitting(false);
     }
@@ -573,11 +1475,16 @@ export default function BajarApp() {
     setError(null);
     try {
       const updated = enable ? await api.shareFood(food.id) : await api.unshareFood(food.id);
-      setFoods((prev) => prev.map((f) => (f.id === updated.id ? updated : f)));
+      mutateFoods((prev) => prev.map((f) => (f.id === updated.id ? updated : f)));
       setSelectedFood(updated);
       setCopiedShare(false);
     } catch (err: any) {
-      handleActionError(err, 'Could not update sharing state. Try again.');
+      if (isOfflineOrServerDown(err)) {
+        setIsOffline(true);
+        setError('Sharing links require an active connection to the server.');
+      } else {
+        handleActionError(err, 'Could not update sharing state. Try again.');
+      }
     } finally {
       setSubmitting(false);
     }
@@ -601,19 +1508,60 @@ export default function BajarApp() {
   const handleUpdatePrice = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedItem || !newPrice) return;
+    const payload = {
+      price: Number(newPrice),
+      unit: selectedItem.unit || undefined,
+      marketNote: newMarketNote.trim() || undefined,
+    };
+
+    const runOffline = () => {
+      const today = new Date().toISOString().slice(0, 10);
+      const localLogId = `local_pl_${Date.now()}`;
+      mutateItems((prev) =>
+        prev.map((item) =>
+          item.id === selectedItem.id
+            ? {
+                ...item,
+                lastPrice: payload.price,
+                priceUnit: payload.unit ?? item.priceUnit,
+                priceHistory: [
+                  {
+                    id: localLogId,
+                    price: payload.price,
+                    unit: payload.unit ?? item.unit,
+                    marketNote: payload.marketNote,
+                    recordedAt: today,
+                  },
+                  ...item.priceHistory,
+                ],
+              }
+            : item,
+        ),
+      );
+      offlineSync.enqueue({ kind: 'updatePrice', ingredientId: selectedItem.id, payload, localLogId });
+      setSelectedItem(null);
+      setDrawerMode(null);
+    };
+
     setSubmitting(true);
     setError(null);
     try {
-      const updated = await api.updatePrice(selectedItem.id, {
-        price: Number(newPrice),
-        unit: selectedItem.unit || undefined,
-        marketNote: newMarketNote.trim() || undefined,
-      });
-      setItems((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+      if (shouldQueueOffline(selectedItem.id)) {
+        runOffline();
+        return;
+      }
+      const updated = await api.updatePrice(selectedItem.id, payload);
+      setIsOffline(false);
+      mutateItems((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
       setSelectedItem(null);
       setDrawerMode(null);
     } catch (err: any) {
-      handleActionError(err, 'Could not log price. Try again.');
+      if (isOfflineOrServerDown(err)) {
+        setIsOffline(true);
+        runOffline();
+      } else {
+        handleActionError(err, 'Could not log price. Try again.');
+      }
     } finally {
       setSubmitting(false);
     }
@@ -622,40 +1570,270 @@ export default function BajarApp() {
   const handleUpdateItemDetails = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedItem || !editIngName.trim()) return;
+    const payload = {
+      name: editIngName.trim(),
+      brand: editIngBrand.trim() || null,
+      qualityNote: editIngNote.trim() || null,
+      isGeneral: editIngGeneral,
+      taxonomyIds: editIngTaxIds,
+      foodIds: editIngFoodIds,
+    };
+
+    const runOffline = () => {
+      mutateItems((prev) =>
+        prev.map((item) =>
+          item.id === selectedItem.id
+            ? {
+                ...item,
+                name: payload.name,
+                brand: payload.brand,
+                qualityNote: payload.qualityNote,
+                isGeneral: payload.isGeneral,
+                scopedFoodId: item.scopedFoodId && payload.isGeneral ? null : item.scopedFoodId,
+                taxonomyIds: payload.taxonomyIds,
+                foodIds: payload.foodIds,
+              }
+            : item,
+        ),
+      );
+      offlineSync.enqueue({ kind: 'updateIngredient', ingredientId: selectedItem.id, payload });
+      setSelectedItem(null);
+      setDrawerMode(null);
+    };
+
     setSubmitting(true);
     setError(null);
     try {
-      const updated = await api.updateIngredient(selectedItem.id, {
-        name: editIngName.trim(),
-        brand: editIngBrand.trim() || null,
-        qualityNote: editIngNote.trim() || null,
-        isGeneral: editIngGeneral,
-        taxonomyIds: editIngTaxIds,
-        foodIds: editIngFoodIds,
-      });
-      setItems((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+      if (
+        shouldQueueOffline(selectedItem.id) ||
+        editIngTaxIds.some(isLocalId) ||
+        editIngFoodIds.some(isLocalId)
+      ) {
+        runOffline();
+        return;
+      }
+      const updated = await api.updateIngredient(selectedItem.id, payload);
+      setIsOffline(false);
+      mutateItems((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
       setSelectedItem(null);
       setDrawerMode(null);
     } catch (err: any) {
-      handleActionError(err, 'Could not update item details. Try again.');
+      if (isOfflineOrServerDown(err)) {
+        setIsOffline(true);
+        runOffline();
+      } else {
+        handleActionError(err, 'Could not update item details. Try again.');
+      }
     } finally {
       setSubmitting(false);
     }
   };
 
   const handleDeleteIngredient = async (id: string) => {
+    const runOffline = () => {
+      mutateItems((prev) => prev.filter((item) => item.id !== id));
+      offlineSync.enqueue({ kind: 'deleteIngredient', ingredientId: id });
+      if (selectedItem?.id === id) {
+        setSelectedItem(null);
+        setDrawerMode(null);
+      }
+    };
+
     setSubmitting(true);
     setError(null);
     try {
+      if (shouldQueueOffline(id)) {
+        runOffline();
+        return;
+      }
       await api.deleteIngredient(id);
-      setItems((prev) => prev.filter((item) => item.id !== id));
-      setSelectedItem(null);
-      setDrawerMode(null);
+      setIsOffline(false);
+      mutateItems((prev) => prev.filter((item) => item.id !== id));
+      if (selectedItem?.id === id) {
+        setSelectedItem(null);
+        setDrawerMode(null);
+      }
     } catch (err: any) {
-      handleActionError(err, 'Could not delete ingredient. Try again.');
+      if (isOfflineOrServerDown(err)) {
+        setIsOffline(true);
+        runOffline();
+      } else {
+        handleActionError(err, 'Could not delete ingredient. Try again.');
+      }
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const handleDeletePriceLog = async (ingredientId: string, logId: string) => {
+    const applyLocalDelete = () => {
+      let updatedItem: IngredientItem | null = null;
+      mutateItems((prev) =>
+        prev.map((item) => {
+          if (item.id !== ingredientId) return item;
+          const remaining = item.priceHistory.filter((entry) => entry.id !== logId);
+          const nextLatest = remaining[0] || null;
+          updatedItem = {
+            ...item,
+            lastPrice: nextLatest ? nextLatest.price : null,
+            priceUnit: nextLatest ? nextLatest.unit ?? item.priceUnit : null,
+            priceHistory: remaining,
+          };
+          return updatedItem;
+        }),
+      );
+      if (updatedItem && selectedItem?.id === ingredientId) {
+        setSelectedItem(updatedItem);
+      }
+      offlineSync.enqueue({ kind: 'deletePriceLog', ingredientId, logId });
+    };
+
+    setSubmitting(true);
+    setError(null);
+    try {
+      if (shouldQueueOffline(ingredientId) || isLocalId(logId)) {
+        applyLocalDelete();
+        return;
+      }
+      const updated = await api.deletePriceLog(ingredientId, logId);
+      setIsOffline(false);
+      mutateItems((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+      if (selectedItem?.id === ingredientId) {
+        setSelectedItem(updated);
+      }
+    } catch (err: any) {
+      if (isOfflineOrServerDown(err)) {
+        setIsOffline(true);
+        applyLocalDelete();
+      } else {
+        handleActionError(err, 'Could not delete price history entry. Try again.');
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleDeleteTaxonomy = async (groupId: string) => {
+    const runOffline = () => {
+      mutateTaxonomies((prev) => prev.filter((t) => t.id !== groupId));
+      mutateFoods((prev) =>
+        prev.map((f) => (f.taxonomyId === groupId ? { ...f, taxonomyId: null } : f)),
+      );
+      mutateItems((prev) =>
+        prev.map((item) => ({ ...item, taxonomyIds: item.taxonomyIds.filter((id) => id !== groupId) })),
+      );
+      if (activeFilter === groupId) setActiveFilter('ALL');
+      if (activeListId && filterByListRef.current[activeListId] === groupId) {
+        filterByListRef.current[activeListId] = 'ALL';
+      }
+      offlineSync.enqueue({ kind: 'deleteTaxonomy', taxonomyId: groupId });
+    };
+
+    setSubmitting(true);
+    setError(null);
+    try {
+      if (shouldQueueOffline(groupId)) {
+        runOffline();
+        return;
+      }
+      await api.deleteTaxonomy(groupId);
+      setIsOffline(false);
+      mutateTaxonomies((prev) => prev.filter((t) => t.id !== groupId));
+      mutateFoods((prev) =>
+        prev.map((f) => (f.taxonomyId === groupId ? { ...f, taxonomyId: null } : f)),
+      );
+      mutateItems((prev) =>
+        prev.map((item) => ({ ...item, taxonomyIds: item.taxonomyIds.filter((id) => id !== groupId) })),
+      );
+      if (activeFilter === groupId) setActiveFilter('ALL');
+      if (activeListId && filterByListRef.current[activeListId] === groupId) {
+        filterByListRef.current[activeListId] = 'ALL';
+      }
+    } catch (err: any) {
+      if (isOfflineOrServerDown(err)) {
+        setIsOffline(true);
+        runOffline();
+      } else {
+        handleActionError(err, 'Could not delete group. Try again.');
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const deleteDialogMeta = useMemo(() => {
+    if (!deleteTarget) return null;
+    switch (deleteTarget.kind) {
+      case 'list': {
+        const isCurrent = deleteTarget.list.id === activeListId;
+        const itemCount = isCurrent
+          ? items.filter((i) => !i.scopedFoodId).length
+          : deleteTarget.list.itemCount;
+        const foodCount = isCurrent ? foods.length : deleteTarget.list.foodCount;
+        const groupCount = isCurrent
+          ? taxonomies.filter((t) => !t.isGeneral).length
+          : deleteTarget.list.groupCount;
+        return {
+          title: `Delete list "${deleteTarget.list.name}"?`,
+          description: `This permanently removes this list along with ${itemCount} ${itemCount === 1 ? 'item' : 'items'}, ${foodCount} ${foodCount === 1 ? 'food' : 'foods'}, and ${groupCount} ${groupCount === 1 ? 'group' : 'groups'} inside it. Other lists are not affected.`,
+          confirmLabel: 'Delete list',
+        };
+      }
+      case 'group':
+        return {
+          title: `Delete group "${deleteTarget.group.name}"?`,
+          description:
+            'Items and foods assigned to this group will stay in your list and simply become ungrouped.',
+          confirmLabel: 'Delete group',
+        };
+      case 'food': {
+        const scopedCount = items.filter((i) => i.scopedFoodId === deleteTarget.food.id).length;
+        return {
+          title: `Delete food "${deleteTarget.food.name}"?`,
+          description:
+            scopedCount > 0
+              ? `Shared items remain in your list, while ${scopedCount} food-only ${scopedCount === 1 ? 'item' : 'items'} inside this dish will also be removed.`
+              : 'This removes the dish from your list. Shared ingredients remain in your list.',
+          confirmLabel: 'Delete food',
+        };
+      }
+      case 'item': {
+        const historyCount = deleteTarget.item.priceHistory?.length || 0;
+        return {
+          title: `Delete item "${deleteTarget.item.name}"?`,
+          description:
+            historyCount > 0
+              ? `This permanently deletes this item along with ${historyCount} logged price ${historyCount === 1 ? 'entry' : 'entries'} from this list.`
+              : 'This permanently deletes this item from this list.',
+          confirmLabel: 'Delete item',
+        };
+      }
+      case 'priceLog': {
+        const unitLabel = deleteTarget.log.unit ? `/${deleteTarget.log.unit}` : '';
+        return {
+          title: `Delete price entry ৳${deleteTarget.log.price}${unitLabel}?`,
+          description: `Logged on ${deleteTarget.log.recordedAt}${deleteTarget.log.marketNote ? ` (${deleteTarget.log.marketNote})` : ''}. If this is the most recent entry, the item's current price will roll back to the previous logged price.`,
+          confirmLabel: 'Delete entry',
+        };
+      }
+    }
+  }, [deleteTarget, activeListId, items, foods.length, taxonomies]);
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    const target = deleteTarget;
+    if (target.kind === 'list') {
+      await handleDeleteList(target.list.id);
+    } else if (target.kind === 'group') {
+      await handleDeleteTaxonomy(target.group.id);
+    } else if (target.kind === 'food') {
+      await handleDeleteFood(target.food.id);
+    } else if (target.kind === 'item') {
+      await handleDeleteIngredient(target.item.id);
+    } else if (target.kind === 'priceLog') {
+      await handleDeletePriceLog(target.item.id, target.log.id);
+    }
+    setDeleteTarget(null);
   };
 
   if (authChecking) {
@@ -693,17 +1871,27 @@ export default function BajarApp() {
   return (
     <main className="mx-auto min-h-screen max-w-xl bg-paper px-4 pb-28">
       <header className="sticky top-0 z-10 border-b border-hairline bg-paper py-4">
-        <div className="mb-3 flex items-center justify-between gap-2">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
             <h1 className="text-xl font-semibold tracking-tight text-ink">Bajar Tracker</h1>
             <p className="truncate text-xs text-ink-secondary">{user.name}</p>
           </div>
           <div className="flex items-center gap-1.5">
+            <PwaInstallButton />
             <Button variant="secondary" className="px-2.5 py-1.5 text-xs sm:px-3.5 sm:py-2 sm:text-sm" onClick={() => setDrawerMode('taxonomy')}>+ Group</Button>
             <Button variant="secondary" className="px-2.5 py-1.5 text-xs sm:px-3.5 sm:py-2 sm:text-sm" onClick={openCreateFood}>+ Food</Button>
             <Button className="px-3 py-1.5 text-xs sm:px-4 sm:py-2 sm:text-sm" onClick={() => openCreateIngredient(viewMode === 'my' ? activeFood?.id : undefined)}>
               <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
               Item
+            </Button>
+            <Button
+              variant="ghost"
+              onClick={() => setViewMode((prev) => (prev === 'settings' ? 'my' : 'settings'))}
+              title="Settings"
+              aria-label="Settings"
+              className={viewMode === 'settings' ? 'bg-surface text-ink' : undefined}
+            >
+              <Settings className="h-4 w-4" strokeWidth={1.5} />
             </Button>
             <Button variant="ghost" onClick={handleLogout} title="Sign out" aria-label="Sign out">
               <LogOut className="h-4 w-4" strokeWidth={1.5} />
@@ -711,46 +1899,101 @@ export default function BajarApp() {
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
-          <div className="relative min-w-0 flex-1">
-            <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-secondary" strokeWidth={1.5} />
-            <Input
-              value={viewMode === 'my' ? query : exploreQuery}
-              onChange={(e) => (viewMode === 'my' ? setQuery(e.target.value) : setExploreQuery(e.target.value))}
-              placeholder={viewMode === 'my' ? 'Search items, brands...' : 'Search community foods...'}
-              className="pl-9"
-            />
+        {viewMode !== 'settings' && (
+          <div className="flex items-center gap-2">
+            <div className="relative min-w-0 flex-1">
+              <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-secondary" strokeWidth={1.5} />
+              <Input
+                value={viewMode === 'my' ? query : exploreQuery}
+                onChange={(e) => (viewMode === 'my' ? setQuery(e.target.value) : setExploreQuery(e.target.value))}
+                placeholder={viewMode === 'my' ? 'Search items, brands...' : 'Search community foods...'}
+                className="pl-9"
+              />
+            </div>
+            <div className="inline-flex shrink-0 items-center rounded-full border border-hairline bg-surface p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setViewMode('my')}
+                className={`rounded-full px-3 py-1.5 font-medium transition-colors ${
+                  viewMode === 'my' ? 'bg-ink text-white' : 'text-ink-secondary hover:text-ink'
+                }`}
+              >
+                My list
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('explore')}
+                className={`rounded-full px-3 py-1.5 font-medium transition-colors ${
+                  viewMode === 'explore' ? 'bg-ink text-white' : 'text-ink-secondary hover:text-ink'
+                }`}
+              >
+                Explore
+              </button>
+            </div>
           </div>
-          <div className="inline-flex shrink-0 items-center rounded-full border border-hairline bg-surface p-0.5 text-xs">
-            <button
-              type="button"
-              onClick={() => setViewMode('my')}
-              className={`rounded-full px-3 py-1.5 font-medium transition-colors ${
-                viewMode === 'my' ? 'bg-ink text-white' : 'text-ink-secondary hover:text-ink'
-              }`}
-            >
-              My list
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode('explore')}
-              className={`rounded-full px-3 py-1.5 font-medium transition-colors ${
-                viewMode === 'explore' ? 'bg-ink text-white' : 'text-ink-secondary hover:text-ink'
-              }`}
-            >
-              Explore
-            </button>
+        )}
+
+        {(isOffline || syncState.pendingCount > 0 || syncState.syncing || syncNotice) && (
+          <div
+            className={`mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-ferio border px-3 py-2 text-xs ${
+              isOffline || syncState.pendingCount > 0
+                ? 'border-amber-200 bg-amber-50/80 text-amber-900'
+                : 'border-emerald-200 bg-emerald-50/70 text-emerald-800'
+            }`}
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              {syncState.syncing ? (
+                <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin" strokeWidth={1.5} />
+              ) : isOffline ? (
+                <WifiOff className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
+              ) : (
+                <Check className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
+              )}
+              <span className="truncate">
+                {syncState.syncing
+                  ? `Syncing ${syncState.pendingCount} offline ${syncState.pendingCount === 1 ? 'change' : 'changes'}...`
+                  : isOffline
+                    ? syncState.pendingCount > 0
+                      ? `Offline mode · Showing saved data · ${syncState.pendingCount} ${syncState.pendingCount === 1 ? 'change' : 'changes'} waiting to sync`
+                      : 'Offline mode · Showing local data · New edits will sync when online'
+                    : syncState.pendingCount > 0
+                      ? `${syncState.pendingCount} offline ${syncState.pendingCount === 1 ? 'change' : 'changes'} waiting to sync`
+                      : syncNotice}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              {syncState.pendingCount > 0 && !syncState.syncing && (
+                <button
+                  type="button"
+                  onClick={() => void syncNow()}
+                  className="rounded-full border border-amber-300 bg-paper px-2.5 py-0.5 text-[11px] font-medium text-ink transition-colors hover:border-ink"
+                >
+                  Sync now
+                </button>
+              )}
+              {!isOffline && syncState.pendingCount === 0 && syncNotice && (
+                <button
+                  type="button"
+                  onClick={() => setSyncNotice(null)}
+                  className="font-medium text-emerald-700 hover:underline"
+                >
+                  Dismiss
+                </button>
+              )}
+            </div>
           </div>
-        </div>
+        )}
 
         {viewMode === 'my' && (
           <div className="mt-3 space-y-2.5">
             {lists.length > 0 && (
               <div className="flex items-center gap-2 border-b border-hairline pb-2.5">
-                <span className="shrink-0 text-[11px] font-medium uppercase tracking-wider text-ink-secondary">
-                  Lists
-                </span>
-                <nav className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto" aria-label="Lists">
+                <OptionStrip
+                  layout={optionsLayout}
+                  ariaLabel="Lists"
+                  wrapClassName="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"
+                  carouselClassName="flex items-center gap-1.5"
+                >
                   {lists.map((l) => {
                     const active = l.id === activeListId;
                     return (
@@ -771,13 +2014,13 @@ export default function BajarApp() {
                   })}
                   <button
                     type="button"
-                    onClick={openCreateList}
+                    onClick={openCreateListWithImport}
                     className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-dashed border-hairline px-2.5 py-1 text-xs font-medium text-ink-secondary transition-colors hover:border-ink hover:text-ink"
                   >
                     <Plus className="h-3 w-3" strokeWidth={1.5} />
                     List
                   </button>
-                </nav>
+                </OptionStrip>
                 {activeList && (
                   <button
                     type="button"
@@ -792,38 +2035,64 @@ export default function BajarApp() {
               </div>
             )}
 
-            <nav className="flex gap-5 overflow-x-auto text-[15px]" aria-label="Groups">
-              <button
-                onClick={() => setActiveFilter('ALL')}
-                className={`whitespace-nowrap pb-1 ${activeFilter === 'ALL' ? 'border-b-2 border-ink font-medium text-ink' : 'text-ink-secondary'}`}
+            <div className="flex items-center justify-between gap-2">
+              <OptionStrip
+                layout={optionsLayout}
+                ariaLabel="Groups"
+                wrapClassName="flex min-w-0 flex-1 flex-wrap items-center gap-x-5 gap-y-2 text-[15px]"
+                carouselClassName="flex items-center gap-5 text-[15px]"
               >
-                All
-              </button>
-              <button
-                onClick={() => setActiveFilter('GENERAL')}
-                className={`whitespace-nowrap pb-1 ${activeFilter === 'GENERAL' ? 'border-b-2 border-ink font-medium text-ink' : 'text-ink-secondary'}`}
-              >
-                General
-              </button>
-              {taxonomies
-                .filter((t) => !t.isGeneral)
-                .map((t) => (
-                  <button
-                    key={t.id}
-                    onClick={() => setActiveFilter(t.id)}
-                    className={`whitespace-nowrap pb-1 ${activeFilter === t.id ? 'border-b-2 border-ink font-medium text-ink' : 'text-ink-secondary'}`}
-                  >
-                    {t.name}
-                  </button>
-                ))}
-            </nav>
+                <button
+                  type="button"
+                  onClick={() => setActiveFilter('ALL')}
+                  className={`shrink-0 whitespace-nowrap pb-1 ${activeFilter === 'ALL' ? 'border-b-2 border-ink font-medium text-ink' : 'text-ink-secondary'}`}
+                >
+                  All
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveFilter('GENERAL')}
+                  className={`shrink-0 whitespace-nowrap pb-1 ${activeFilter === 'GENERAL' ? 'border-b-2 border-ink font-medium text-ink' : 'text-ink-secondary'}`}
+                >
+                  General
+                </button>
+                {taxonomies
+                  .filter((t) => !t.isGeneral)
+                  .map((t) => (
+                    <button
+                      type="button"
+                      key={t.id}
+                      onClick={() => setActiveFilter(t.id)}
+                      className={`shrink-0 whitespace-nowrap pb-1 ${activeFilter === t.id ? 'border-b-2 border-ink font-medium text-ink' : 'text-ink-secondary'}`}
+                    >
+                      {t.name}
+                    </button>
+                  ))}
+              </OptionStrip>
+              {lists.length > 1 && activeList && (
+                <button
+                  type="button"
+                  onClick={openImportToActiveList}
+                  title="Import items, foods, or groups from another list"
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-hairline bg-paper px-2.5 py-1 text-xs font-medium text-ink transition-colors hover:border-ink"
+                >
+                  <Download className="h-3 w-3" strokeWidth={1.5} />
+                  Import
+                </button>
+              )}
+            </div>
 
             {foods.length > 0 && (
               <div className="flex items-center gap-2.5 border-t border-hairline pt-2.5">
                 <span className="shrink-0 text-[11px] font-medium uppercase tracking-wider text-ink-secondary">
                   Foods
                 </span>
-                <nav className="flex gap-2 overflow-x-auto" aria-label="Foods">
+                <OptionStrip
+                  layout={optionsLayout}
+                  ariaLabel="Foods"
+                  wrapClassName="flex min-w-0 flex-1 flex-wrap items-center gap-2"
+                  carouselClassName="flex items-center gap-2"
+                >
                   {foods.map((f) => {
                     const active = activeFilter === f.id;
                     return (
@@ -831,7 +2100,7 @@ export default function BajarApp() {
                         key={f.id}
                         type="button"
                         onClick={() => setActiveFilter(f.id)}
-                        className={`whitespace-nowrap rounded-full border px-3 py-1 text-sm font-medium transition-colors ${
+                        className={`shrink-0 whitespace-nowrap rounded-full border px-3 py-1 text-sm font-medium transition-colors ${
                           active
                             ? 'border-ink bg-ink text-white'
                             : 'border-hairline bg-surface text-ink-secondary hover:text-ink'
@@ -841,29 +2110,196 @@ export default function BajarApp() {
                       </button>
                     );
                   })}
-                </nav>
+                </OptionStrip>
+              </div>
+            )}
+
+            {importStatusMessage && (
+              <div className="flex items-center justify-between rounded-ferio border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs text-emerald-800">
+                <span>{importStatusMessage}</span>
+                <button
+                  type="button"
+                  onClick={() => setImportStatusMessage(null)}
+                  className="ml-3 font-medium text-emerald-700 hover:underline"
+                >
+                  Dismiss
+                </button>
               </div>
             )}
           </div>
         )}
       </header>
 
-      {viewMode === 'explore' ? (
+      {viewMode === 'settings' && (
+        <section className="space-y-6 py-5" aria-label="Settings">
+          <div className="flex items-center justify-between border-b border-hairline pb-3">
+            <div>
+              <h2 className="text-lg font-semibold text-ink">Settings</h2>
+              <p className="text-xs text-ink-secondary">Customize navigation layout and offline sync.</p>
+            </div>
+            <Button variant="secondary" onClick={() => setViewMode('my')}>
+              <ArrowLeft className="h-3.5 w-3.5" strokeWidth={1.5} />
+              Back
+            </Button>
+          </div>
+
+          <div className="space-y-3">
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-wider text-ink-secondary">
+                Options display layout
+              </p>
+              <p className="mt-0.5 text-sm text-ink-secondary">
+                Choose how Lists, Groups, Foods, and Explore categories display when you have many options.
+              </p>
+            </div>
+
+            <div className="grid gap-2.5 sm:grid-cols-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setOptionsLayout('wrap');
+                  saveOptionsLayout('wrap');
+                }}
+                className={`rounded-ferio border p-4 text-left transition-colors ${
+                  optionsLayout === 'wrap'
+                    ? 'border-ink bg-surface'
+                    : 'border-hairline bg-paper hover:border-ink/40'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-sm font-semibold text-ink">Flex wrap (Show all)</span>
+                  <span
+                    className={`flex h-4 w-4 items-center justify-center rounded-full border ${
+                      optionsLayout === 'wrap'
+                        ? 'border-ink bg-ink text-white'
+                        : 'border-hairline bg-paper text-transparent'
+                    }`}
+                  >
+                    <Check className="h-2.5 w-2.5" strokeWidth={2} />
+                  </span>
+                </div>
+                <p className="mt-1 text-xs text-ink-secondary">
+                  Wraps options cleanly across multiple lines without horizontal scrolling.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setOptionsLayout('carousel');
+                  saveOptionsLayout('carousel');
+                }}
+                className={`rounded-ferio border p-4 text-left transition-colors ${
+                  optionsLayout === 'carousel'
+                    ? 'border-ink bg-surface'
+                    : 'border-hairline bg-paper hover:border-ink/40'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-sm font-semibold text-ink">Carousel (Arrow controls)</span>
+                  <span
+                    className={`flex h-4 w-4 items-center justify-center rounded-full border ${
+                      optionsLayout === 'carousel'
+                        ? 'border-ink bg-ink text-white'
+                        : 'border-hairline bg-paper text-transparent'
+                    }`}
+                  >
+                    <Check className="h-2.5 w-2.5" strokeWidth={2} />
+                  </span>
+                </div>
+                <p className="mt-1 text-xs text-ink-secondary">
+                  Keeps options on a single clean row with left/right arrow buttons and no scrollbar.
+                </p>
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-3 border-t border-hairline pt-5">
+            <p className="text-xs font-semibold uppercase tracking-wider text-ink-secondary">
+              Account &amp; Offline Sync
+            </p>
+            <div className="divide-y divide-hairline rounded-ferio border border-hairline bg-surface text-sm">
+              <div className="flex items-center justify-between gap-3 px-4 py-3">
+                <span className="text-ink-secondary">Signed in as</span>
+                <span className="truncate font-medium text-ink">{user.email}</span>
+              </div>
+              <div className="flex items-center justify-between gap-3 px-4 py-3">
+                <span className="text-ink-secondary">Connection</span>
+                <span className="font-medium text-ink">{isOffline ? 'Offline mode' : 'Connected'}</span>
+              </div>
+              <div className="flex items-center justify-between gap-3 px-4 py-3">
+                <span className="text-ink-secondary">Pending offline changes</span>
+                <span className="font-medium tabular-nums text-ink">{syncState.pendingCount}</span>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {syncState.pendingCount > 0 && (
+                <Button
+                  type="button"
+                  disabled={syncState.syncing}
+                  onClick={() => void syncNow()}
+                >
+                  {syncState.syncing ? 'Syncing...' : `Sync now (${syncState.pendingCount})`}
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={loading || isOffline}
+                onClick={() => void loadAll(activeListId, { force: true })}
+              >
+                Refresh cached data
+              </Button>
+            </div>
+          </div>
+        </section>
+      )}
+
+      <div className={viewMode === 'explore' ? 'block' : 'hidden'}>
         <ExploreView
+          active={viewMode === 'explore'}
+          optionsLayout={optionsLayout}
           query={exploreQuery}
           activeListId={activeListId || undefined}
           onSavedFood={async (saved) => {
-            await loadAll(saved.listId || activeListId);
+            const destListId = saved.listId || activeListId;
+            if (destListId) clientCache.markStalePrefix(CACHE_KEYS.listBundle(destListId));
+            clientCache.markStalePrefix(CACHE_KEYS.lists);
+            clientCache.markStalePrefix('library:');
+            await loadAll(destListId, { force: true });
             setActiveFilter(saved.id);
           }}
           onSavedList={async (saved) => {
-            await loadAll(saved.id);
+            clientCache.markStalePrefix(CACHE_KEYS.lists);
+            clientCache.markStalePrefix('library:');
+            await loadAll(saved.id, { force: true });
             setActiveFilter('ALL');
           }}
           onSessionError={handleSessionReset}
         />
-      ) : (
-        <>
+      </div>
+
+      <div className={viewMode === 'my' ? 'block' : 'hidden'}>
+          {activeGroup && (
+            <section className="flex items-center justify-between gap-2 border-b border-hairline py-2.5">
+              <div className="flex min-w-0 items-center gap-2">
+                <h2 className="truncate text-sm font-semibold text-ink">{activeGroup.name}</h2>
+                <span className="text-xs tabular-nums text-ink-secondary">
+                  {filtered.length} {filtered.length === 1 ? 'item' : 'items'}
+                </span>
+              </div>
+              <Button
+                variant="ghost"
+                onClick={() => setDeleteTarget({ kind: 'group', group: activeGroup })}
+                aria-label={`Delete group ${activeGroup.name}`}
+                className="text-xs text-rose-700 hover:bg-rose-50 hover:text-rose-800"
+              >
+                <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                Delete group
+              </Button>
+            </section>
+          )}
+
           {activeFood && (
             <section className="border-b border-hairline py-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -910,6 +2346,15 @@ export default function BajarApp() {
                   <Button variant="ghost" onClick={() => openEditFood(activeFood)} title="Edit food" aria-label="Edit food">
                     <Pencil className="h-3.5 w-3.5" strokeWidth={1.5} />
                   </Button>
+                  <Button
+                    variant="ghost"
+                    onClick={() => setDeleteTarget({ kind: 'food', food: activeFood })}
+                    title="Delete food"
+                    aria-label={`Delete food ${activeFood.name}`}
+                    className="text-ink-secondary hover:text-rose-700"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  </Button>
                 </div>
               </div>
               <YoutubeRecipePreview youtubeUrls={activeFood.youtubeUrls} foodName={activeFood.name} />
@@ -920,7 +2365,7 @@ export default function BajarApp() {
         <div className="mt-3 flex items-center justify-between gap-3 rounded-ferio border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
           <span>{error}</span>
           <div className="flex items-center gap-1">
-            <Button variant="ghost" onClick={() => loadAll()}>Retry</Button>
+            <Button variant="ghost" onClick={() => loadAll(undefined, { force: true })}>Retry</Button>
             <button type="button" onClick={() => setError(null)} className="text-rose-700" aria-label="Dismiss error">
               <X className="h-3.5 w-3.5" strokeWidth={1.5} />
             </button>
@@ -934,16 +2379,35 @@ export default function BajarApp() {
         ) : filtered.length === 0 ? (
           <div className="py-16 text-center">
             <p className="text-sm text-ink-secondary">
-              {activeFood ? `No items in ${activeFood.name} yet.` : 'No ingredients match this filter.'}
+              {activeFood
+                ? `No items in ${activeFood.name} yet.`
+                : items.filter((i) => !i.scopedFoodId).length === 0 && foods.length === 0 && !query.trim()
+                  ? `No items or foods in ${activeList?.name || 'this list'} yet.`
+                  : 'No ingredients match this filter.'}
             </p>
-            <div className="mt-4 flex justify-center gap-2">
+            <div className="mt-4 flex flex-wrap justify-center gap-2">
               {activeFood && (
                 <Button variant="secondary" onClick={() => openAssignFood(activeFood)}>
                   Assign existing items
                 </Button>
               )}
+              {!activeFood && lists.length > 1 && (
+                <Button variant="secondary" onClick={openImportToActiveList}>
+                  Import from list
+                </Button>
+              )}
+              {!activeFood && (
+                <>
+                  <Button variant="secondary" onClick={openCreateFood}>
+                    Create food
+                  </Button>
+                  <Button variant="secondary" onClick={() => setDrawerMode('taxonomy')}>
+                    Create group
+                  </Button>
+                </>
+              )}
               <Button onClick={() => openCreateIngredient(activeFood?.id)}>
-                {activeFood ? 'Add new item' : 'Add ingredient'}
+                {activeFood ? 'Add new item' : 'Add item'}
               </Button>
             </div>
           </div>
@@ -954,6 +2418,7 @@ export default function BajarApp() {
             return (
               <button
                 key={item.id}
+                type="button"
                 onClick={() => openItemDetail(item)}
                 className="flex w-full items-start justify-between gap-4 py-3.5 text-left transition-colors hover:bg-surface/60"
               >
@@ -992,8 +2457,7 @@ export default function BajarApp() {
           }}
         />
       )}
-        </>
-      )}
+      </div>
 
       {drawerMode && (
         <div className="fixed inset-0 z-20 flex items-end justify-center bg-ink/20">
@@ -1002,6 +2466,7 @@ export default function BajarApp() {
               <h2 className="text-lg font-semibold text-ink">
                 {drawerMode === 'list' && 'Create list'}
                 {drawerMode === 'editList' && `Edit ${selectedList?.name || 'list'}`}
+                {drawerMode === 'importToList' && `Import into ${activeList?.name || 'list'}`}
                 {drawerMode === 'ingredient' && 'Add ingredient'}
                 {drawerMode === 'taxonomy' && 'Create group'}
                 {drawerMode === 'food' && 'Create food'}
@@ -1039,9 +2504,26 @@ export default function BajarApp() {
                 </label>
 
                 {drawerMode === 'list' ? (
-                  <Button type="submit" disabled={submitting} className="w-full py-2.5 text-sm">
-                    {submitting ? 'Saving...' : 'Create list'}
-                  </Button>
+                  <>
+                    <ListImportPicker
+                      library={importLibrary}
+                      loading={importLoading}
+                      selectedGroupIds={importGroupIds}
+                      selectedFoodIds={importFoodIds}
+                      selectedIngredientIds={importIngredientIds}
+                      onChangeGroupIds={setImportGroupIds}
+                      onChangeFoodIds={setImportFoodIds}
+                      onChangeIngredientIds={setImportIngredientIds}
+                      title="Include items, foods, or groups from existing lists (optional)"
+                    />
+                    <Button type="submit" disabled={submitting} className="w-full py-2.5 text-sm">
+                      {submitting
+                        ? 'Saving...'
+                        : totalImportSelected > 0
+                          ? `Create list & import (${totalImportSelected})`
+                          : 'Create list'}
+                    </Button>
+                  </>
                 ) : (
                   <div className="space-y-2">
                     <div className="flex gap-2">
@@ -1053,7 +2535,8 @@ export default function BajarApp() {
                           type="button"
                           variant="danger"
                           disabled={submitting}
-                          onClick={() => selectedList && handleDeleteList(selectedList.id)}
+                          onClick={() => selectedList && setDeleteTarget({ kind: 'list', list: selectedList })}
+                          aria-label="Delete list"
                         >
                           <Trash2 className="h-4 w-4" strokeWidth={1.5} />
                         </Button>
@@ -1066,6 +2549,33 @@ export default function BajarApp() {
                     )}
                   </div>
                 )}
+              </form>
+            )}
+
+            {drawerMode === 'importToList' && activeList && (
+              <form onSubmit={handleImportToList} className="space-y-3">
+                <ListImportPicker
+                  library={importLibrary}
+                  loading={importLoading}
+                  selectedGroupIds={importGroupIds}
+                  selectedFoodIds={importFoodIds}
+                  selectedIngredientIds={importIngredientIds}
+                  onChangeGroupIds={setImportGroupIds}
+                  onChangeFoodIds={setImportFoodIds}
+                  onChangeIngredientIds={setImportIngredientIds}
+                  title="Select from your other lists"
+                />
+                <Button
+                  type="submit"
+                  disabled={submitting || totalImportSelected === 0}
+                  className="w-full py-2.5 text-sm"
+                >
+                  {submitting
+                    ? 'Importing...'
+                    : totalImportSelected > 0
+                      ? `Import into ${activeList.name} (${totalImportSelected})`
+                      : 'Select items, foods, or groups to import'}
+                </Button>
               </form>
             )}
 
@@ -1248,7 +2758,8 @@ export default function BajarApp() {
                       type="button"
                       variant="danger"
                       disabled={submitting}
-                      onClick={() => selectedFood && handleDeleteFood(selectedFood.id)}
+                      onClick={() => selectedFood && setDeleteTarget({ kind: 'food', food: selectedFood })}
+                      aria-label="Delete food"
                     >
                       <Trash2 className="h-4 w-4" strokeWidth={1.5} />
                     </Button>
@@ -1388,7 +2899,13 @@ export default function BajarApp() {
                       <Button type="submit" disabled={submitting} className="flex-1 py-2.5 text-sm">
                         {submitting ? 'Saving...' : 'Log price'}
                       </Button>
-                      <Button type="button" variant="danger" disabled={submitting} onClick={() => handleDeleteIngredient(selectedItem.id)}>
+                      <Button
+                        type="button"
+                        variant="danger"
+                        disabled={submitting}
+                        onClick={() => setDeleteTarget({ kind: 'item', item: selectedItem })}
+                        aria-label="Delete item"
+                      >
                         <Trash2 className="h-4 w-4" strokeWidth={1.5} />
                       </Button>
                     </div>
@@ -1397,9 +2914,23 @@ export default function BajarApp() {
                         <p className="mb-2 text-[11px] font-medium uppercase tracking-wide text-ink-secondary">Price history</p>
                         <ul className="divide-y divide-hairline text-xs">
                           {selectedItem.priceHistory.map((log) => (
-                            <li key={log.id} className="flex justify-between py-1.5 tabular-nums">
-                              <span className="text-ink-secondary">{log.recordedAt}{log.marketNote ? ` · ${log.marketNote}` : ''}</span>
-                              <span className="font-medium text-ink">৳{log.price}{log.unit ? `/${log.unit}` : ''}</span>
+                            <li key={log.id} className="flex items-center justify-between gap-3 py-1.5 tabular-nums">
+                              <span className="min-w-0 truncate text-ink-secondary">
+                                {log.recordedAt}{log.marketNote ? ` · ${log.marketNote}` : ''}
+                              </span>
+                              <div className="flex shrink-0 items-center gap-2">
+                                <span className="font-medium text-ink">৳{log.price}{log.unit ? `/${log.unit}` : ''}</span>
+                                <button
+                                  type="button"
+                                  disabled={submitting}
+                                  onClick={() => setDeleteTarget({ kind: 'priceLog', item: selectedItem, log })}
+                                  title="Delete price entry"
+                                  aria-label={`Delete price entry ৳${log.price}`}
+                                  className="rounded p-1 text-ink-secondary/75 transition-colors hover:bg-rose-50 hover:text-rose-700 disabled:opacity-50"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                                </button>
+                              </div>
                             </li>
                           ))}
                         </ul>
@@ -1444,9 +2975,20 @@ export default function BajarApp() {
                         </div>
                       </div>
                     )}
-                    <Button type="submit" disabled={submitting} className="w-full py-2.5 text-sm">
-                      {submitting ? 'Saving...' : 'Save changes'}
-                    </Button>
+                    <div className="flex gap-2">
+                      <Button type="submit" disabled={submitting} className="flex-1 py-2.5 text-sm">
+                        {submitting ? 'Saving...' : 'Save changes'}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="danger"
+                        disabled={submitting}
+                        onClick={() => setDeleteTarget({ kind: 'item', item: selectedItem })}
+                        aria-label="Delete item"
+                      >
+                        <Trash2 className="h-4 w-4" strokeWidth={1.5} />
+                      </Button>
+                    </div>
                   </form>
                 )}
               </div>
@@ -1454,6 +2996,18 @@ export default function BajarApp() {
           </div>
         </div>
       )}
+
+      <ConfirmDeleteDialog
+        open={Boolean(deleteTarget && deleteDialogMeta)}
+        title={deleteDialogMeta?.title || ''}
+        description={deleteDialogMeta?.description || ''}
+        confirmLabel={deleteDialogMeta?.confirmLabel || 'Delete'}
+        loading={submitting}
+        onCancel={() => {
+          if (!submitting) setDeleteTarget(null);
+        }}
+        onConfirm={handleConfirmDelete}
+      />
     </main>
   );
 }

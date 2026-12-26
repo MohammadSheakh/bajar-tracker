@@ -1,16 +1,20 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, Play, X } from 'lucide-react';
 import { InfiniteScrollDock } from '@/components/infinite-scroll-dock';
+import { OptionStrip, type OptionsLayoutMode } from '@/components/option-strip';
 import { StarRatingInput, StarRatingSummary } from '@/components/star-rating';
 import { YoutubeRecipePreview } from '@/components/youtube-recipe-preview';
 import { Button } from '@/components/ui/button';
 import { api } from '@/lib/api';
+import { CACHE_KEYS, DEFAULT_EXPLORE_STALE_MS, clientCache } from '@/lib/client-cache';
 import { formatPrice } from '@/lib/format';
 import type { BajarList, ExploreFoodItem, ExploreListEntry, FoodItem } from '@/lib/types';
 
 interface ExploreViewProps {
+  active?: boolean;
+  optionsLayout?: OptionsLayoutMode;
   query: string;
   activeListId?: string;
   onSavedFood: (food: FoodItem) => Promise<void> | void;
@@ -18,9 +22,34 @@ interface ExploreViewProps {
   onSessionError: (err: unknown) => boolean;
 }
 
+interface ExploreFoodsCacheEntry {
+  categories: string[];
+  items: ExploreFoodItem[];
+  totalCount: number;
+  startPage: number;
+  endPage: number;
+  totalPages: number;
+}
+
+interface ExploreListsCacheEntry {
+  items: ExploreListEntry[];
+  totalCount: number;
+  startPage: number;
+  endPage: number;
+  totalPages: number;
+}
+
 const EXPLORE_PAGE_SIZE = 12;
 
-export function ExploreView({ query, activeListId, onSavedFood, onSavedList, onSessionError }: ExploreViewProps) {
+export function ExploreView({
+  active = true,
+  optionsLayout = 'wrap',
+  query,
+  activeListId,
+  onSavedFood,
+  onSavedList,
+  onSessionError,
+}: ExploreViewProps) {
   const [exploreTab, setExploreTab] = useState<'foods' | 'lists'>('foods');
 
   // Foods state
@@ -42,18 +71,54 @@ export function ExploreView({ query, activeListId, onSavedFood, onSavedList, onS
   const [listTotalPages, setListTotalPages] = useState(1);
   const [selectedList, setSelectedList] = useState<ExploreListEntry | null>(null);
 
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [savedFoodId, setSavedFoodId] = useState<string | null>(null);
   const [savedListId, setSavedListId] = useState<string | null>(null);
 
+  const foodsReqRef = useRef(0);
+  const listsReqRef = useRef(0);
+  const itemsRef = useRef<ExploreFoodItem[]>([]);
+  const publicListsRef = useRef<ExploreListEntry[]>([]);
+
+  useEffect(() => {
+    itemsRef.current = items;
+  }, [items]);
+
+  useEffect(() => {
+    publicListsRef.current = publicLists;
+  }, [publicLists]);
+
   const fetchFoodsPage = useCallback(
     async (page: number, mode: 'replace' | 'append') => {
-      if (mode === 'replace') setLoading(true);
-      else setLoadingMore(true);
+      const cacheKey = CACHE_KEYS.exploreFoods(categoryFilter, query);
+      let hasWarmHit = false;
+
+      if (mode === 'replace' && page === 1) {
+        const hit = clientCache.get<ExploreFoodsCacheEntry>(cacheKey);
+        if (hit) {
+          hasWarmHit = true;
+          setCategories(hit.data.categories);
+          setItems(hit.data.items);
+          itemsRef.current = hit.data.items;
+          setTotalCount(hit.data.totalCount);
+          setStartPage(hit.data.startPage);
+          setEndPage(hit.data.endPage);
+          setTotalPages(hit.data.totalPages);
+          setLoading(false);
+          if (!hit.isStale) {
+            return;
+          }
+        }
+      }
+
+      const reqId = ++foodsReqRef.current;
+      if (mode === 'replace' && !hasWarmHit) setLoading(true);
+      else if (mode === 'append') setLoadingMore(true);
       setError(null);
+
       try {
         const res = await api.getExploreFoods({
           category: categoryFilter,
@@ -61,75 +126,149 @@ export function ExploreView({ query, activeListId, onSavedFood, onSavedList, onS
           page,
           limit: EXPLORE_PAGE_SIZE,
         });
+        if (reqId !== foodsReqRef.current) return;
+
+        let nextItems: ExploreFoodItem[];
+        let nextStart = res.page;
+        let nextEnd = res.page;
+
+        if (mode === 'append') {
+          const prev = itemsRef.current;
+          const seen = new Set(prev.map((p) => p.id));
+          nextItems = [...prev, ...res.items.filter((i) => !seen.has(i.id))];
+          nextStart = startPage;
+          nextEnd = res.page;
+        } else {
+          nextItems = res.items;
+          nextStart = res.page;
+          nextEnd = res.page;
+        }
+
         setCategories(res.categories);
         setTotalCount(res.total);
         setTotalPages(res.totalPages);
-        if (mode === 'append') {
-          setItems((prev) => {
-            const seen = new Set(prev.map((p) => p.id));
-            return [...prev, ...res.items.filter((i) => !seen.has(i.id))];
-          });
-          setEndPage(res.page);
-        } else {
-          setItems(res.items);
-          setStartPage(res.page);
-          setEndPage(res.page);
-        }
+        setItems(nextItems);
+        itemsRef.current = nextItems;
+        setStartPage(nextStart);
+        setEndPage(nextEnd);
+
+        clientCache.set<ExploreFoodsCacheEntry>(
+          cacheKey,
+          {
+            categories: res.categories,
+            items: nextItems,
+            totalCount: res.total,
+            startPage: nextStart,
+            endPage: nextEnd,
+            totalPages: res.totalPages,
+          },
+          DEFAULT_EXPLORE_STALE_MS,
+        );
       } catch (err: any) {
-        if (!onSessionError(err)) {
+        if (!onSessionError(err) && !hasWarmHit) {
           setError(err?.message || 'Unable to load Explore foods. Try again.');
         }
       } finally {
-        setLoading(false);
-        setLoadingMore(false);
+        if (reqId === foodsReqRef.current) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
       }
     },
-    [categoryFilter, query, onSessionError],
+    [categoryFilter, query, onSessionError, startPage],
   );
 
   const fetchListsPage = useCallback(
     async (page: number, mode: 'replace' | 'append') => {
-      if (mode === 'replace') setLoading(true);
-      else setLoadingMore(true);
+      const cacheKey = CACHE_KEYS.exploreLists(query);
+      let hasWarmHit = false;
+
+      if (mode === 'replace' && page === 1) {
+        const hit = clientCache.get<ExploreListsCacheEntry>(cacheKey);
+        if (hit) {
+          hasWarmHit = true;
+          setPublicLists(hit.data.items);
+          publicListsRef.current = hit.data.items;
+          setListTotalCount(hit.data.totalCount);
+          setListStartPage(hit.data.startPage);
+          setListEndPage(hit.data.endPage);
+          setListTotalPages(hit.data.totalPages);
+          setLoading(false);
+          if (!hit.isStale) {
+            return;
+          }
+        }
+      }
+
+      const reqId = ++listsReqRef.current;
+      if (mode === 'replace' && !hasWarmHit) setLoading(true);
+      else if (mode === 'append') setLoadingMore(true);
       setError(null);
+
       try {
         const res = await api.getExploreLists({
           q: query,
           page,
           limit: EXPLORE_PAGE_SIZE,
         });
+        if (reqId !== listsReqRef.current) return;
+
+        let nextLists: ExploreListEntry[];
+        let nextStart = res.page;
+        let nextEnd = res.page;
+
+        if (mode === 'append') {
+          const prev = publicListsRef.current;
+          const seen = new Set(prev.map((p) => p.id));
+          nextLists = [...prev, ...res.items.filter((i) => !seen.has(i.id))];
+          nextStart = listStartPage;
+          nextEnd = res.page;
+        } else {
+          nextLists = res.items;
+          nextStart = res.page;
+          nextEnd = res.page;
+        }
+
         setListTotalCount(res.total);
         setListTotalPages(res.totalPages);
-        if (mode === 'append') {
-          setPublicLists((prev) => {
-            const seen = new Set(prev.map((p) => p.id));
-            return [...prev, ...res.items.filter((i) => !seen.has(i.id))];
-          });
-          setListEndPage(res.page);
-        } else {
-          setPublicLists(res.items);
-          setListStartPage(res.page);
-          setListEndPage(res.page);
-        }
+        setPublicLists(nextLists);
+        publicListsRef.current = nextLists;
+        setListStartPage(nextStart);
+        setListEndPage(nextEnd);
+
+        clientCache.set<ExploreListsCacheEntry>(
+          cacheKey,
+          {
+            items: nextLists,
+            totalCount: res.total,
+            startPage: nextStart,
+            endPage: nextEnd,
+            totalPages: res.totalPages,
+          },
+          DEFAULT_EXPLORE_STALE_MS,
+        );
       } catch (err: any) {
-        if (!onSessionError(err)) {
+        if (!onSessionError(err) && !hasWarmHit) {
           setError(err?.message || 'Unable to load public lists. Try again.');
         }
       } finally {
-        setLoading(false);
-        setLoadingMore(false);
+        if (reqId === listsReqRef.current) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
       }
     },
-    [query, onSessionError],
+    [query, onSessionError, listStartPage],
   );
 
   useEffect(() => {
+    if (!active) return;
     if (exploreTab === 'foods') {
-      fetchFoodsPage(1, 'replace');
+      void fetchFoodsPage(1, 'replace');
     } else {
-      fetchListsPage(1, 'replace');
+      void fetchListsPage(1, 'replace');
     }
-  }, [exploreTab, fetchFoodsPage, fetchListsPage]);
+  }, [active, exploreTab, fetchFoodsPage, fetchListsPage]);
 
   const handleLoadMore = useCallback(() => {
     if (loadingMore) return;
@@ -181,7 +320,22 @@ export function ExploreView({ query, activeListId, onSavedFood, onSavedList, onS
             }
           : item;
       setSelected((prev) => (prev ? patch(prev) : null));
-      setItems((prev) => prev.map(patch));
+      const updatedItems = itemsRef.current.map(patch);
+      setItems(updatedItems);
+      itemsRef.current = updatedItems;
+      clientCache.markStalePrefix('explore:foods:');
+      clientCache.set<ExploreFoodsCacheEntry>(
+        CACHE_KEYS.exploreFoods(categoryFilter, query),
+        {
+          categories,
+          items: updatedItems,
+          totalCount,
+          startPage,
+          endPage,
+          totalPages,
+        },
+        DEFAULT_EXPLORE_STALE_MS,
+      );
     } catch (err: any) {
       if (!onSessionError(err)) {
         setError(err?.message || 'Could not submit rating. Try again.');
@@ -200,7 +354,22 @@ export function ExploreView({ query, activeListId, onSavedFood, onSavedList, onS
       setSavedFoodId(saved.id);
       const patch = (item: ExploreFoodItem) => (item.id === selected.id ? { ...item, isSaved: true } : item);
       setSelected((prev) => (prev ? patch(prev) : null));
-      setItems((prev) => prev.map(patch));
+      const updatedItems = itemsRef.current.map(patch);
+      setItems(updatedItems);
+      itemsRef.current = updatedItems;
+      clientCache.markStalePrefix('explore:foods:');
+      clientCache.set<ExploreFoodsCacheEntry>(
+        CACHE_KEYS.exploreFoods(categoryFilter, query),
+        {
+          categories,
+          items: updatedItems,
+          totalCount,
+          startPage,
+          endPage,
+          totalPages,
+        },
+        DEFAULT_EXPLORE_STALE_MS,
+      );
       await onSavedFood(saved);
     } catch (err: any) {
       if (!onSessionError(err)) {
@@ -221,7 +390,21 @@ export function ExploreView({ query, activeListId, onSavedFood, onSavedList, onS
       const patch = (entry: ExploreListEntry) =>
         entry.id === selectedList.id ? { ...entry, isSaved: true } : entry;
       setSelectedList((prev) => (prev ? patch(prev) : null));
-      setPublicLists((prev) => prev.map(patch));
+      const updatedLists = publicListsRef.current.map(patch);
+      setPublicLists(updatedLists);
+      publicListsRef.current = updatedLists;
+      clientCache.markStalePrefix('explore:lists:');
+      clientCache.set<ExploreListsCacheEntry>(
+        CACHE_KEYS.exploreLists(query),
+        {
+          items: updatedLists,
+          totalCount: listTotalCount,
+          startPage: listStartPage,
+          endPage: listEndPage,
+          totalPages: listTotalPages,
+        },
+        DEFAULT_EXPLORE_STALE_MS,
+      );
       await onSavedList(saved);
     } catch (err: any) {
       if (!onSessionError(err)) {
@@ -257,7 +440,12 @@ export function ExploreView({ query, activeListId, onSavedFood, onSavedList, onS
         </div>
 
         {exploreTab === 'foods' && (
-          <nav className="flex min-w-0 flex-1 gap-4 overflow-x-auto text-[15px]">
+          <OptionStrip
+            layout={optionsLayout}
+            ariaLabel="Explore categories"
+            wrapClassName="flex min-w-0 flex-1 flex-wrap items-center gap-x-4 gap-y-1.5 text-[15px]"
+            carouselClassName="flex items-center gap-4 text-[15px]"
+          >
             <button
               type="button"
               onClick={() => setCategoryFilter('ALL')}
@@ -279,7 +467,7 @@ export function ExploreView({ query, activeListId, onSavedFood, onSavedList, onS
                 {cat}
               </button>
             ))}
-          </nav>
+          </OptionStrip>
         )}
       </div>
 

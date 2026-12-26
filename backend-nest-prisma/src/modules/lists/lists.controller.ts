@@ -2,6 +2,7 @@ import { Body, Controller, Delete, Get, Param, Patch, Post, Query, UseGuards } f
 import { AuthUser, CurrentUser } from '../auth/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CreateListDto } from './dto/create-list.dto';
+import { ImportToListDto } from './dto/import-to-list.dto';
 import { UpdateListDto } from './dto/update-list.dto';
 import { ListsService } from './lists.service';
 
@@ -13,6 +14,11 @@ export class ListsController {
   @Get()
   findMine(@CurrentUser() user: AuthUser) {
     return this.listsService.findMine(user.id);
+  }
+
+  @Get('library')
+  getImportLibrary(@CurrentUser() user: AuthUser, @Query('excludeListId') excludeListId?: string) {
+    return this.listsService.getImportLibrary(user.id, excludeListId);
   }
 
   @Get('explore')
@@ -32,6 +38,11 @@ export class ListsController {
     return this.listsService.create(user.id, dto);
   }
 
+  @Post(':id/import')
+  importToList(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() dto: ImportToListDto) {
+    return this.listsService.importIntoList(user.id, id, dto);
+  }
+
   @Patch(':id')
   update(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() dto: UpdateListDto) {
     return this.listsService.update(user.id, id, dto);
@@ -42,4 +53,3 @@ export class ListsController {
     return this.listsService.remove(user.id, id);
   }
 }
-

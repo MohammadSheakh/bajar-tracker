@@ -34,6 +34,11 @@ export class IngredientsController {
     return this.ingredientsService.updatePrice(user.id, id, dto);
   }
 
+  @Delete(':id/price-history/:logId')
+  removePriceLog(@CurrentUser() user: AuthUser, @Param('id') id: string, @Param('logId') logId: string) {
+    return this.ingredientsService.removePriceLog(user.id, id, logId);
+  }
+
   @Delete(':id')
   remove(@CurrentUser() user: AuthUser, @Param('id') id: string) {
     return this.ingredientsService.remove(user.id, id);
