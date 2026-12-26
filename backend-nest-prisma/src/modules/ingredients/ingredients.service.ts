@@ -1,5 +1,6 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '@app/database';
+import { RedisService } from '@app/redis';
 import { ListsService } from '../lists/lists.service';
 import { CreateIngredientDto } from './dto/create-ingredient.dto';
 import { UpdateIngredientDto } from './dto/update-ingredient.dto';
@@ -15,6 +16,7 @@ const INCLUDE_RELATIONS = {
 export class IngredientsService {
   constructor(
     private readonly prisma: PrismaService,
+    private readonly redis: RedisService,
     private readonly listsService: ListsService,
   ) {}
 
@@ -22,28 +24,43 @@ export class IngredientsService {
     userId: string,
     query: { q?: string; general?: string; taxonomyId?: string; foodId?: string; includeScoped?: string; listId?: string },
   ) {
-    const where: any = { userId };
-    if (query.listId) {
-      where.listId = query.listId;
-    }
-    if (!query.foodId && query.includeScoped !== 'true') {
-      where.scopedFoodId = null;
-    }
-    if (query.q) {
-      where.OR = [
-        { name: { contains: query.q, mode: 'insensitive' } },
-        { brand: { contains: query.q, mode: 'insensitive' } },
-        { qualityNote: { contains: query.q, mode: 'insensitive' } },
-      ];
-    }
-    if (query.general === 'true') where.isGeneral = true;
-    if (query.taxonomyId) where.taxonomies = { some: { taxonomyId: query.taxonomyId } };
-    if (query.foodId) where.foods = { some: { foodId: query.foodId } };
+    const epoch = await this.redis.getUserCatalogVersion(userId);
+    const keyPayload = Buffer.from(
+      JSON.stringify([
+        query.listId || '',
+        query.general || '',
+        query.taxonomyId || '',
+        query.foodId || '',
+        query.includeScoped || '',
+        query.q || '',
+      ]),
+    ).toString('base64url');
+    const cacheKey = `cache:u:${userId}:v${epoch}:ing:${keyPayload}`;
 
-    return this.prisma.ingredient.findMany({
-      where,
-      include: INCLUDE_RELATIONS,
-      orderBy: { updatedAt: 'desc' },
+    return this.redis.remember(cacheKey, 600, () => {
+      const where: any = { userId };
+      if (query.listId) {
+        where.listId = query.listId;
+      }
+      if (!query.foodId && query.includeScoped !== 'true') {
+        where.scopedFoodId = null;
+      }
+      if (query.q) {
+        where.OR = [
+          { name: { contains: query.q, mode: 'insensitive' } },
+          { brand: { contains: query.q, mode: 'insensitive' } },
+          { qualityNote: { contains: query.q, mode: 'insensitive' } },
+        ];
+      }
+      if (query.general === 'true') where.isGeneral = true;
+      if (query.taxonomyId) where.taxonomies = { some: { taxonomyId: query.taxonomyId } };
+      if (query.foodId) where.foods = { some: { foodId: query.foodId } };
+
+      return this.prisma.ingredient.findMany({
+        where,
+        include: INCLUDE_RELATIONS,
+        orderBy: { updatedAt: 'desc' },
+      });
     });
   }
 
@@ -71,7 +88,7 @@ export class IngredientsService {
   async create(userId: string, dto: CreateIngredientDto) {
     const { taxonomyIds = [], foodIds = [], listId: requestedListId, ...data } = dto;
     const listId = await this.listsService.resolveListId(userId, requestedListId);
-    return this.prisma.$transaction(async (tx) => {
+    const created = await this.prisma.$transaction(async (tx) => {
       const ingredient = await tx.ingredient.create({ data: { ...data, userId, listId } });
       await this.syncRelations(tx, ingredient.id, userId, taxonomyIds, foodIds);
       if (data.lastPrice != null) {
@@ -81,6 +98,16 @@ export class IngredientsService {
       }
       return tx.ingredient.findUnique({ where: { id: ingredient.id }, include: INCLUDE_RELATIONS });
     });
+    await this.invalidateAfterMutation(userId);
+    return created;
+  }
+
+  private invalidateAfterMutation(userId: string) {
+    return Promise.all([
+      this.redis.invalidateUserCatalog(userId),
+      this.redis.invalidateExploreFoods(),
+      this.redis.invalidateExploreLists(),
+    ]);
   }
 
   async update(userId: string, id: string, dto: UpdateIngredientDto) {
@@ -92,18 +119,20 @@ export class IngredientsService {
     if (existing.scopedFoodId && dto.isGeneral === true) {
       updateData.scopedFoodId = null;
     }
-    return this.prisma.$transaction(async (tx) => {
+    const updated = await this.prisma.$transaction(async (tx) => {
       await tx.ingredient.update({ where: { id }, data: updateData });
       await this.syncRelations(tx, id, userId, taxonomyIds, foodIds);
       return tx.ingredient.findUnique({ where: { id }, include: INCLUDE_RELATIONS });
     });
+    await this.invalidateAfterMutation(userId);
+    return updated;
   }
 
   async updatePrice(userId: string, id: string, dto: UpdatePriceDto) {
     const existing = await this.prisma.ingredient.findFirst({ where: { id, userId } });
     if (!existing) throw new NotFoundException('Ingredient not found');
 
-    return this.prisma.$transaction(async (tx) => {
+    const updated = await this.prisma.$transaction(async (tx) => {
       await tx.ingredient.update({
         where: { id },
         data: { lastPrice: dto.price, priceUnit: dto.unit ?? existing.priceUnit },
@@ -113,12 +142,41 @@ export class IngredientsService {
       });
       return tx.ingredient.findUnique({ where: { id }, include: INCLUDE_RELATIONS });
     });
+    await this.invalidateAfterMutation(userId);
+    return updated;
+  }
+
+  async removePriceLog(userId: string, id: string, logId: string) {
+    const existingLog = await this.prisma.ingredientPriceLog.findFirst({
+      where: { id: logId, ingredientId: id, ingredient: { userId } },
+      include: { ingredient: { select: { priceUnit: true } } },
+    });
+    if (!existingLog) throw new NotFoundException('Price history entry not found');
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      await tx.ingredientPriceLog.delete({ where: { id: logId } });
+      const latest = await tx.ingredientPriceLog.findFirst({
+        where: { ingredientId: id },
+        orderBy: { recordedAt: 'desc' },
+      });
+      await tx.ingredient.update({
+        where: { id },
+        data: {
+          lastPrice: latest ? latest.price : null,
+          priceUnit: latest ? latest.unit ?? existingLog.ingredient.priceUnit : null,
+        },
+      });
+      return tx.ingredient.findUnique({ where: { id }, include: INCLUDE_RELATIONS });
+    });
+    await this.invalidateAfterMutation(userId);
+    return updated;
   }
 
   async remove(userId: string, id: string) {
     const existing = await this.prisma.ingredient.findFirst({ where: { id, userId } });
     if (!existing) throw new NotFoundException('Ingredient not found');
     await this.prisma.ingredient.delete({ where: { id } });
+    await this.invalidateAfterMutation(userId);
     return { id, deleted: true };
   }
 }

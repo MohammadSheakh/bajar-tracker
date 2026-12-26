@@ -9,19 +9,24 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
 
   constructor() {
     super();
-    // Retry once on transient Neon serverless idle disconnects (P1017 / P1001 / P2024).
+    // Retry transient Neon serverless idle/network hiccups with backoff WITHOUT tearing down
+    // the shared query engine for concurrent in-flight requests.
     this.$use(async (params, next) => {
-      try {
-        return await next(params);
-      } catch (err) {
-        const code = err instanceof Prisma.PrismaClientKnownRequestError ? err.code : undefined;
-        if (code && TRANSIENT_PRISMA_CODES.has(code)) {
-          this.logger.warn(`Transient Prisma error (${code}) on ${params.model}.${params.action}; reconnecting...`);
-          await this.$disconnect().catch(() => {});
-          await this.$connect();
-          return next(params);
+      const maxAttempts = 3;
+      for (let attempt = 1; ; attempt++) {
+        try {
+          return await next(params);
+        } catch (err) {
+          const code = err instanceof Prisma.PrismaClientKnownRequestError ? err.code : undefined;
+          const isTransient = Boolean(code && TRANSIENT_PRISMA_CODES.has(code));
+          if (!isTransient || attempt >= maxAttempts) {
+            throw err;
+          }
+          this.logger.warn(
+            `Transient Prisma error (${code}) on ${params.model}.${params.action} (attempt ${attempt}/${maxAttempts}); retrying...`,
+          );
+          await new Promise((resolve) => setTimeout(resolve, attempt * 200));
         }
-        throw err;
       }
     });
   }

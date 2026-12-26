@@ -74,16 +74,20 @@ export class FoodsService {
   }
 
   async findAll(userId: string, taxonomyId?: string, listId?: string) {
-    const foods = await this.prisma.food.findMany({
-      where: {
-        userId,
-        ...(taxonomyId ? { taxonomyId } : {}),
-        ...(listId ? { listId } : {}),
-      },
-      include: INCLUDE_FOOD,
-      orderBy: { name: 'asc' },
+    const epoch = await this.redis.getUserCatalogVersion(userId);
+    const key = `cache:u:${userId}:v${epoch}:foods:${taxonomyId || 'all'}:${listId || 'all'}`;
+    return this.redis.remember(key, 600, async () => {
+      const foods = await this.prisma.food.findMany({
+        where: {
+          userId,
+          ...(taxonomyId ? { taxonomyId } : {}),
+          ...(listId ? { listId } : {}),
+        },
+        include: INCLUDE_FOOD,
+        orderBy: { name: 'asc' },
+      });
+      return foods.map((f) => this.formatFood(f, userId));
     });
-    return foods.map((f) => this.formatFood(f, userId));
   }
 
   private normalizeYoutubeUrls(urls?: string[]): string[] {
@@ -176,6 +180,10 @@ export class FoodsService {
       return tx.food.findUnique({ where: { id: createdFood.id }, include: INCLUDE_FOOD });
     });
 
+    await Promise.all([
+      this.redis.invalidateUserCatalog(userId),
+      this.redis.invalidateUserExploreMeta(userId),
+    ]);
     return this.formatFood(cloned, userId);
   }
 
@@ -205,6 +213,10 @@ export class FoodsService {
       await this.syncFoodIngredients(tx, food.id, userId, dto.ingredientIds);
       return tx.food.findUnique({ where: { id: food.id }, include: INCLUDE_FOOD });
     });
+    await this.redis.invalidateUserCatalog(userId);
+    if (dto.isPublic) {
+      await this.redis.invalidateExploreFoods();
+    }
     return this.formatFood(created, userId);
   }
 
@@ -241,6 +253,10 @@ export class FoodsService {
       await this.syncFoodIngredients(tx, id, userId, dto.ingredientIds);
       return tx.food.findUnique({ where: { id }, include: INCLUDE_FOOD });
     });
+    await this.redis.invalidateUserCatalog(userId);
+    if (existing.isPublic || dto.isPublic !== undefined) {
+      await this.redis.invalidateExploreFoods();
+    }
     return this.formatFood(updated, userId);
   }
 
@@ -253,6 +269,7 @@ export class FoodsService {
       data: { isShared: true, shareToken },
       include: INCLUDE_FOOD,
     });
+    await this.redis.invalidateUserCatalog(userId);
     return this.formatFood(updated, userId);
   }
 
@@ -264,6 +281,7 @@ export class FoodsService {
       data: { isShared: false },
       include: INCLUDE_FOOD,
     });
+    await this.redis.invalidateUserCatalog(userId);
     return this.formatFood(updated, userId);
   }
 
@@ -300,35 +318,62 @@ export class FoodsService {
 
   /** List all published public foods grouped by category with ratings and pagination for Explore. */
   async findExplore(currentUserId: string, category?: string, q?: string, page = 1, limit = 12) {
-    const [foods, savedFoods] = await Promise.all([
-      this.prisma.food.findMany({
-        where: { isPublic: true },
-        include: INCLUDE_EXPLORE_FOOD,
-        orderBy: { updatedAt: 'desc' },
+    const [foodsEpoch, metaEpoch] = await Promise.all([
+      this.redis.getExploreFoodsVersion(),
+      this.redis.getUserExploreMetaVersion(currentUserId),
+    ]);
+
+    const [catalog, userMeta] = await Promise.all([
+      this.redis.remember(`cache:explore:foods:v${foodsEpoch}`, 600, async () => {
+        const foods = await this.prisma.food.findMany({
+          where: { isPublic: true },
+          include: INCLUDE_EXPLORE_FOOD,
+          orderBy: { updatedAt: 'desc' },
+        });
+        return foods.map((food) => {
+          const { averageRating, ratingCount } = this.computeRatingSummary(food.ratings);
+          return {
+            id: food.id,
+            ownerId: food.userId,
+            name: food.name,
+            notes: food.notes,
+            youtubeUrls: food.youtubeUrls || [],
+            category: this.resolveFoodCategory(food),
+            ownerName: food.user?.name || 'Someone',
+            averageRating,
+            ratingCount,
+            ingredients: food.ingredients.map((link) => this.formatPublicIngredient(link.ingredient)),
+            updatedAt: food.updatedAt,
+          };
+        });
       }),
-      this.prisma.food.findMany({
-        where: { userId: currentUserId, sourceFoodId: { not: null } },
-        select: { sourceFoodId: true },
+      this.redis.remember(`cache:u:${currentUserId}:exmeta:v${metaEpoch}:foods`, 600, async () => {
+        const [savedFoods, ratings] = await Promise.all([
+          this.prisma.food.findMany({
+            where: { userId: currentUserId, sourceFoodId: { not: null } },
+            select: { sourceFoodId: true },
+          }),
+          this.prisma.foodRating.findMany({
+            where: { userId: currentUserId },
+            select: { foodId: true, rating: true },
+          }),
+        ]);
+        const myRatings: Record<string, number> = {};
+        for (const r of ratings) myRatings[r.foodId] = r.rating;
+        return {
+          savedSourceIds: savedFoods.map((f) => f.sourceFoodId).filter((id): id is string => Boolean(id)),
+          myRatings,
+        };
       }),
     ]);
-    const savedSourceIds = new Set(savedFoods.map((f) => f.sourceFoodId).filter(Boolean));
 
-    const formatted = foods.map((food) => {
-      const resolvedCategory = this.resolveFoodCategory(food);
-      return {
-        id: food.id,
-        name: food.name,
-        notes: food.notes,
-        youtubeUrls: food.youtubeUrls || [],
-        category: resolvedCategory,
-        ownerName: food.user?.name || 'Someone',
-        isOwner: food.userId === currentUserId,
-        isSaved: savedSourceIds.has(food.id),
-        ...this.computeRatingSummary(food.ratings, currentUserId),
-        ingredients: food.ingredients.map((link) => this.formatPublicIngredient(link.ingredient)),
-        updatedAt: food.updatedAt,
-      };
-    });
+    const savedSourceIds = new Set(userMeta.savedSourceIds);
+    const formatted = catalog.map(({ ownerId, ...rest }) => ({
+      ...rest,
+      isOwner: ownerId === currentUserId,
+      isSaved: savedSourceIds.has(rest.id),
+      myRating: userMeta.myRatings[rest.id] ?? null,
+    }));
 
     const categories = Array.from(new Set(formatted.map((f) => f.category))).sort((a, b) => a.localeCompare(b));
     const categoryFilter = category?.trim().toLowerCase();
@@ -380,6 +425,13 @@ export class FoodsService {
       where: { foodId },
       select: { userId: true, rating: true },
     });
+
+    await Promise.all([
+      this.redis.invalidateExploreFoods(),
+      this.redis.invalidateUserExploreMeta(userId),
+      ...(food.userId ? [this.redis.invalidateUserCatalog(food.userId)] : []),
+    ]);
+
     return {
       foodId,
       ...this.computeRatingSummary(ratings, userId),
@@ -466,6 +518,11 @@ export class FoodsService {
     const existing = await this.prisma.food.findFirst({ where: { id, userId } });
     if (!existing) throw new NotFoundException('Food not found');
     await this.prisma.food.delete({ where: { id } });
+    await Promise.all([
+      this.redis.invalidateUserCatalog(userId),
+      this.redis.invalidateExploreLists(),
+      ...(existing.isPublic ? [this.redis.invalidateExploreFoods()] : []),
+    ]);
     return { id, deleted: true };
   }
 }
