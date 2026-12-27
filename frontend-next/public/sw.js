@@ -1,4 +1,4 @@
-const CACHE_NAME = 'bajar-tracker-v10';
+const CACHE_NAME = 'bajar-tracker-v11';
 const PRECACHE_ASSETS = [
   '/',
   '/manifest.webmanifest',

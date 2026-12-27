@@ -729,21 +729,39 @@ export function ExploreView({
       {selectedList && (
         <div className="fixed inset-0 z-20 flex items-end justify-center bg-ink/20">
           <div className="max-h-[88vh] w-full max-w-xl overflow-y-auto rounded-t-ferio border-t border-hairline bg-paper p-5">
-            <div className="flex items-start justify-between gap-3">
-              <div className="min-w-0">
-                <p className="text-xs font-medium uppercase tracking-wider text-ink-secondary">
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-3">
+                <p className="min-w-0 truncate text-xs font-medium uppercase tracking-wider text-ink-secondary">
                   Public list · by {selectedList.ownerName}
                 </p>
-                <h2 className="mt-1 text-lg font-semibold text-ink">{selectedList.name}</h2>
+                <button
+                  type="button"
+                  onClick={() => setSelectedList(null)}
+                  className="shrink-0 text-ink-secondary transition-colors hover:text-ink"
+                  aria-label="Close"
+                >
+                  <X className="h-5 w-5" strokeWidth={1.5} />
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => setSelectedList(null)}
-                className="text-ink-secondary"
-                aria-label="Close"
-              >
-                <X className="h-5 w-5" strokeWidth={1.5} />
-              </button>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <h2 className="min-w-0 truncate text-lg font-semibold text-ink">{selectedList.name}</h2>
+                {!selectedList.isOwner &&
+                  (selectedList.isSaved || savedListId ? (
+                    <span className="ml-auto inline-flex shrink-0 items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1 text-xs font-medium text-emerald-800">
+                      <Check className="h-3.5 w-3.5" strokeWidth={2} />
+                      Saved
+                    </span>
+                  ) : (
+                    <Button
+                      type="button"
+                      onClick={handleSaveList}
+                      disabled={saving}
+                      className="ml-auto shrink-0 px-3.5 py-1.5 text-xs"
+                    >
+                      {saving ? 'Saving...' : 'Save list to my lists'}
+                    </Button>
+                  ))}
+              </div>
             </div>
 
             {selectedList.description && (
@@ -817,14 +835,9 @@ export function ExploreView({
                   </Button>
                 </div>
               ) : (
-                <div className="space-y-2">
-                  <p className="text-xs text-ink-secondary">
-                    Saves as a separate list in your account without mixing into your General List.
-                  </p>
-                  <Button type="button" onClick={handleSaveList} disabled={saving} className="w-full py-2.5 text-sm">
-                    {saving ? 'Saving...' : 'Save list to my lists'}
-                  </Button>
-                </div>
+                <p className="text-xs text-ink-secondary">
+                  Saves as a separate list in your account without mixing into your General List.
+                </p>
               )}
             </div>
           </div>
