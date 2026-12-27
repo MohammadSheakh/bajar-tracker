@@ -8,6 +8,7 @@ import { HealthModule } from './modules/health/health.module';
 import { TaxonomyModule } from './modules/taxonomy/taxonomy.module';
 import { FoodsModule } from './modules/foods/foods.module';
 import { IngredientsModule } from './modules/ingredients/ingredients.module';
+import { BadgesModule } from './modules/badges/badges.module';
 
 @Module({
   imports: [
@@ -20,6 +21,7 @@ import { IngredientsModule } from './modules/ingredients/ingredients.module';
     TaxonomyModule,
     FoodsModule,
     IngredientsModule,
+    BadgesModule,
   ],
 })
 export class AppModule {}

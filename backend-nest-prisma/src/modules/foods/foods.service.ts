@@ -17,7 +17,7 @@ export interface YoutubeRecipeSuggestion {
 
 const INCLUDE_FOOD = {
   taxonomy: true,
-  ingredients: { include: { ingredient: true } },
+  ingredients: { include: { ingredient: { include: { badges: { include: { badge: true } } } } } },
   ratings: { select: { userId: true, rating: true } },
 };
 
@@ -152,8 +152,10 @@ export class FoodsService {
             name: src.name,
             brand: src.brand,
             qualityNote: src.qualityNote,
+            additionalNote: src.additionalNote,
             defaultQty: src.defaultQty,
             unit: src.unit,
+            askingPrice: src.askingPrice,
             lastPrice: src.lastPrice,
             minPrice: src.minPrice,
             maxPrice: src.maxPrice,

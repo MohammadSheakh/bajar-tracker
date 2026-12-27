@@ -243,11 +243,14 @@ export class ListsService {
     targetListId: string,
     srcIng: {
       id: string;
+      badges?: Array<{ badgeId: string }>;
       name: string;
       brand: string | null;
       qualityNote: string | null;
+      additionalNote: string | null;
       defaultQty: Prisma.Decimal | number | null;
       unit: string | null;
+      askingPrice: Prisma.Decimal | number | null;
       lastPrice: Prisma.Decimal | number | null;
       minPrice: Prisma.Decimal | number | null;
       maxPrice: Prisma.Decimal | number | null;
@@ -282,8 +285,10 @@ export class ListsService {
         name: srcIng.name,
         brand: srcIng.brand,
         qualityNote: srcIng.qualityNote,
+        additionalNote: srcIng.additionalNote,
         defaultQty: srcIng.defaultQty,
         unit: srcIng.unit,
+        askingPrice: srcIng.askingPrice,
         lastPrice: srcIng.lastPrice,
         minPrice: srcIng.minPrice,
         maxPrice: srcIng.maxPrice,
@@ -292,6 +297,12 @@ export class ListsService {
         isGeneral: srcIng.isGeneral,
       },
     });
+    if (srcIng.badges?.length) {
+      await tx.ingredientBadge.createMany({
+        data: srcIng.badges.map((b) => ({ ingredientId: created.id, badgeId: b.badgeId })),
+        skipDuplicates: true,
+      });
+    }
     if (srcIng.lastPrice != null) {
       await tx.ingredientPriceLog.create({
         data: {
@@ -327,7 +338,7 @@ export class ListsService {
         where: { id: { in: groupIds }, userId, listId: { not: targetListId } },
         include: {
           ingredients: {
-            include: { ingredient: true },
+            include: { ingredient: { include: { badges: { select: { badgeId: true } } } } },
           },
         },
       });
@@ -378,7 +389,10 @@ export class ListsService {
           scopedFoodId: null,
           listId: { not: targetListId },
         },
-        include: { taxonomies: { include: { taxonomy: true } } },
+        include: {
+          taxonomies: { include: { taxonomy: true } },
+          badges: { select: { badgeId: true } },
+        },
       });
 
       for (const srcIng of sourceItems) {
@@ -419,7 +433,9 @@ export class ListsService {
         where: { id: { in: foodIds }, userId, listId: { not: targetListId } },
         include: {
           taxonomy: true,
-          ingredients: { include: { ingredient: true } },
+          ingredients: {
+            include: { ingredient: { include: { badges: { select: { badgeId: true } } } } },
+          },
         },
       });
 
@@ -499,8 +515,10 @@ export class ListsService {
                   name: srcIng.name,
                   brand: srcIng.brand,
                   qualityNote: srcIng.qualityNote,
+                  additionalNote: srcIng.additionalNote,
                   defaultQty: srcIng.defaultQty,
                   unit: srcIng.unit,
+                  askingPrice: srcIng.askingPrice,
                   lastPrice: srcIng.lastPrice,
                   minPrice: srcIng.minPrice,
                   maxPrice: srcIng.maxPrice,
@@ -509,6 +527,12 @@ export class ListsService {
                   isGeneral: false,
                 },
               });
+              if (srcIng.badges?.length) {
+                await tx.ingredientBadge.createMany({
+                  data: srcIng.badges.map((b) => ({ ingredientId: clonedScoped.id, badgeId: b.badgeId })),
+                  skipDuplicates: true,
+                });
+              }
               if (srcIng.lastPrice != null) {
                 await tx.ingredientPriceLog.create({
                   data: {
@@ -616,8 +640,10 @@ export class ListsService {
             name: ing.name,
             brand: ing.brand,
             qualityNote: ing.qualityNote,
+            additionalNote: ing.additionalNote,
             defaultQty: ing.defaultQty,
             unit: ing.unit,
+            askingPrice: ing.askingPrice,
             lastPrice: ing.lastPrice,
             minPrice: ing.minPrice,
             maxPrice: ing.maxPrice,
@@ -741,8 +767,10 @@ export class ListsService {
             name: ing.name,
             brand: ing.brand,
             qualityNote: ing.qualityNote,
+            additionalNote: ing.additionalNote,
             defaultQty: ing.defaultQty,
             unit: ing.unit,
+            askingPrice: ing.askingPrice,
             lastPrice: ing.lastPrice,
             minPrice: ing.minPrice,
             maxPrice: ing.maxPrice,
@@ -801,8 +829,10 @@ export class ListsService {
                 name: srcIng.name,
                 brand: srcIng.brand,
                 qualityNote: srcIng.qualityNote,
+                additionalNote: srcIng.additionalNote,
                 defaultQty: srcIng.defaultQty,
                 unit: srcIng.unit,
+                askingPrice: srcIng.askingPrice,
                 lastPrice: srcIng.lastPrice,
                 minPrice: srcIng.minPrice,
                 maxPrice: srcIng.maxPrice,

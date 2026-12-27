@@ -21,6 +21,7 @@ export const DEFAULT_LIBRARY_STALE_MS = 30_000;
 
 export const CACHE_KEYS = {
   lists: 'lists',
+  badges: 'badges',
   activeListId: 'activeListId',
   listBundle: (listId: string) => `list:${listId}`,
   library: (excludeListId?: string) => `library:${excludeListId || 'all'}`,

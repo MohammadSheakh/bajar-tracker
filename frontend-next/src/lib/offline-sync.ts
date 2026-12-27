@@ -2,9 +2,9 @@
 
 import { ApiError, api, isOfflineOrServerDown } from '@/lib/api';
 import { CACHE_KEYS, DEFAULT_LIST_STALE_MS, clientCache } from '@/lib/client-cache';
-import type { BajarList, BajarTaxonomy, FoodItem, IngredientItem, TaxonomyType } from '@/lib/types';
+import type { BajarList, BajarTaxonomy, BadgeTone, FoodItem, IngredientItem, ItemBadge, TaxonomyType } from '@/lib/types';
 
-export type LocalIdKind = 'list' | 'tax' | 'food' | 'ing';
+export type LocalIdKind = 'list' | 'tax' | 'food' | 'ing' | 'badge';
 
 export function makeLocalId(kind: LocalIdKind): string {
   return `local_${kind}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -15,6 +15,12 @@ export function isLocalId(id?: string | null): boolean {
 }
 
 export type SyncOpPayload =
+  | {
+      kind: 'createBadge';
+      tempId: string;
+      payload: { name: string; tone?: BadgeTone };
+    }
+  | { kind: 'deleteBadge'; badgeId: string }
   | {
       kind: 'createList';
       tempId: string;
@@ -79,13 +85,16 @@ export type SyncOpPayload =
         name: string;
         brand?: string;
         qualityNote?: string;
+        additionalNote?: string;
         defaultQty?: number;
         unit?: string;
+        askingPrice?: number;
         lastPrice?: number;
         isGeneral: boolean;
         taxonomyIds: string[];
         foodIds: string[];
         listId?: string;
+        badgeIds?: string[];
       };
     }
   | {
@@ -95,9 +104,15 @@ export type SyncOpPayload =
         name?: string;
         brand?: string | null;
         qualityNote?: string | null;
+        additionalNote?: string | null;
+        defaultQty?: number | null;
+        unit?: string | null;
+        askingPrice?: number | null;
+        lastPrice?: number | null;
         isGeneral?: boolean;
         taxonomyIds?: string[];
         foodIds?: string[];
+        badgeIds?: string[];
       };
     }
   | {
@@ -406,6 +421,39 @@ class OfflineSyncEngine {
       return op;
     }
 
+    if (op.kind === 'deleteBadge') {
+      const targetId = op.badgeId;
+      ops = ops.map((existing) => {
+        if (existing.kind === 'createIngredient' && existing.payload.badgeIds) {
+          return {
+            ...existing,
+            payload: {
+              ...existing.payload,
+              badgeIds: existing.payload.badgeIds.filter((id) => id !== targetId),
+            },
+          };
+        }
+        if (existing.kind === 'updateIngredient' && existing.payload.badgeIds) {
+          return {
+            ...existing,
+            payload: {
+              ...existing.payload,
+              badgeIds: existing.payload.badgeIds.filter((id) => id !== targetId),
+            },
+          };
+        }
+        return existing;
+      });
+      if (isLocalId(targetId)) {
+        ops = ops.filter((existing) => !(existing.kind === 'createBadge' && existing.tempId === targetId));
+        this.saveOutbox(ops);
+        return null;
+      }
+      ops.push(op);
+      this.saveOutbox(ops);
+      return op;
+    }
+
     if (op.kind === 'deleteList') {
       const targetId = op.listId;
       if (isLocalId(targetId)) {
@@ -502,9 +550,25 @@ class OfflineSyncEngine {
               ...(op.payload.qualityNote !== undefined
                 ? { qualityNote: op.payload.qualityNote || undefined }
                 : {}),
+              ...(op.payload.additionalNote !== undefined
+                ? { additionalNote: op.payload.additionalNote || undefined }
+                : {}),
+              ...(op.payload.defaultQty !== undefined
+                ? { defaultQty: op.payload.defaultQty ?? undefined }
+                : {}),
+              ...(op.payload.unit !== undefined
+                ? { unit: op.payload.unit || undefined }
+                : {}),
+              ...(op.payload.askingPrice !== undefined
+                ? { askingPrice: op.payload.askingPrice ?? undefined }
+                : {}),
+              ...(op.payload.lastPrice !== undefined
+                ? { lastPrice: op.payload.lastPrice ?? undefined }
+                : {}),
               ...(op.payload.isGeneral !== undefined ? { isGeneral: op.payload.isGeneral } : {}),
               ...(op.payload.taxonomyIds !== undefined ? { taxonomyIds: op.payload.taxonomyIds } : {}),
               ...(op.payload.foodIds !== undefined ? { foodIds: op.payload.foodIds } : {}),
+              ...(op.payload.badgeIds !== undefined ? { badgeIds: op.payload.badgeIds } : {}),
             },
           };
           this.saveOutbox(ops);
@@ -537,6 +601,14 @@ class OfflineSyncEngine {
     ops.push(op);
     this.saveOutbox(ops);
     return op;
+  }
+
+  private migrateCachedBadgeId(tempId: string, realBadge: ItemBadge) {
+    const cachedBadges = clientCache.get<ItemBadge[]>(CACHE_KEYS.badges);
+    if (cachedBadges?.data) {
+      const next = cachedBadges.data.map((b) => (b.id === tempId ? realBadge : b));
+      clientCache.set(CACHE_KEYS.badges, next, DEFAULT_LIST_STALE_MS);
+    }
   }
 
   private migrateCachedListId(tempId: string, realId: string) {
@@ -572,6 +644,17 @@ class OfflineSyncEngine {
     const resArr = (ids?: string[]) => (ids ? ids.map(resId).filter((id) => !isLocalId(id)) : undefined);
 
     switch (op.kind) {
+      case 'createBadge': {
+        const created = await api.createBadge(op.payload);
+        idMap[op.tempId] = created.id;
+        this.saveIdMap(idMap);
+        this.migrateCachedBadgeId(op.tempId, created);
+        return;
+      }
+      case 'deleteBadge': {
+        await api.deleteBadge(resId(op.badgeId));
+        return;
+      }
       case 'createList': {
         const created = await api.createList({
           ...op.payload,
@@ -647,6 +730,7 @@ class OfflineSyncEngine {
         const created = await api.createIngredient({
           ...op.payload,
           listId: op.payload.listId ? resId(op.payload.listId) : undefined,
+          badgeIds: resArr(op.payload.badgeIds) || [],
           taxonomyIds: resArr(op.payload.taxonomyIds) || [],
           foodIds: resArr(op.payload.foodIds) || [],
         });
@@ -657,6 +741,7 @@ class OfflineSyncEngine {
       case 'updateIngredient': {
         await api.updateIngredient(resId(op.ingredientId), {
           ...op.payload,
+          badgeIds: resArr(op.payload.badgeIds),
           taxonomyIds: resArr(op.payload.taxonomyIds),
           foodIds: resArr(op.payload.foodIds),
         });

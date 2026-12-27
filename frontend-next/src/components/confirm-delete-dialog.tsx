@@ -1,7 +1,8 @@
 'use client';
 
-import { useEffect, useRef } from 'react';
-import { Trash2, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Check, Trash2, X } from 'lucide-react';
+import HoldButton from '@/components/HoldButton';
 import { Button } from '@/components/ui/button';
 
 interface ConfirmDeleteDialogProps {
@@ -18,15 +19,19 @@ export function ConfirmDeleteDialog({
   open,
   title,
   description,
-  confirmLabel = 'Delete',
+  confirmLabel = 'Hold to delete',
   loading = false,
   onCancel,
   onConfirm,
 }: ConfirmDeleteDialogProps) {
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [tapHint, setTapHint] = useState(false);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setTapHint(false);
+      return;
+    }
     cancelBtnRef.current?.focus();
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -39,6 +44,10 @@ export function ConfirmDeleteDialog({
   }, [open, loading, onCancel]);
 
   if (!open) return null;
+
+  const holdLabel = confirmLabel.toLowerCase().startsWith('hold')
+    ? confirmLabel
+    : `Hold to ${confirmLabel.toLowerCase()}`;
 
   return (
     <div
@@ -82,6 +91,12 @@ export function ConfirmDeleteDialog({
           {description}
         </p>
 
+        {tapHint && (
+          <p className="mt-2.5 text-xs font-medium text-rose-700">
+            Press and hold the delete button until the red fill completes.
+          </p>
+        )}
+
         <div className="mt-5 flex items-center justify-end gap-2 border-t border-hairline pt-4">
           <Button
             ref={cancelBtnRef}
@@ -92,17 +107,35 @@ export function ConfirmDeleteDialog({
           >
             Cancel
           </Button>
-          <Button
-            type="button"
-            variant="danger"
+          <HoldButton
+            size="sm"
+            radius={999}
+            backgroundColor="#111114"
+            fillColor="#dc3745"
+            textColor="#f5f5f5"
+            fillTextColor="#ffffff"
+            fillDirection="right"
+            holdTime={1500}
+            releaseTime={200}
+            pressScale={0.97}
+            wave
+            waveAmplitude={6}
+            glow
+            resetAfter={1200}
             disabled={loading}
-            onClick={() => void onConfirm()}
+            icon={<Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />}
+            doneIcon={<Check className="h-3.5 w-3.5" strokeWidth={2} />}
+            doneLabel={loading ? 'Deleting...' : 'Deleted'}
+            onTap={() => setTapHint(true)}
+            onHold={() => {
+              setTapHint(false);
+              void onConfirm();
+            }}
           >
-            {loading ? 'Deleting...' : confirmLabel}
-          </Button>
+            {loading ? 'Deleting...' : holdLabel}
+          </HoldButton>
         </div>
       </div>
     </div>
   );
 }
-

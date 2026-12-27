@@ -7,6 +7,7 @@ import { UpdateIngredientDto } from './dto/update-ingredient.dto';
 import { UpdatePriceDto } from './dto/update-price.dto';
 
 const INCLUDE_RELATIONS = {
+  badges: { include: { badge: true }, orderBy: { badge: { sortOrder: 'asc' as const } } },
   taxonomies: { include: { taxonomy: true } },
   foods: { include: { food: true } },
   priceHistory: { orderBy: { recordedAt: 'desc' as const }, take: 10 },
@@ -22,7 +23,7 @@ export class IngredientsService {
 
   async findAll(
     userId: string,
-    query: { q?: string; general?: string; taxonomyId?: string; foodId?: string; includeScoped?: string; listId?: string },
+    query: { q?: string; general?: string; taxonomyId?: string; foodId?: string; includeScoped?: string; listId?: string; badgeId?: string },
   ) {
     const epoch = await this.redis.getUserCatalogVersion(userId);
     const keyPayload = Buffer.from(
@@ -32,6 +33,7 @@ export class IngredientsService {
         query.taxonomyId || '',
         query.foodId || '',
         query.includeScoped || '',
+        query.badgeId || '',
         query.q || '',
       ]),
     ).toString('base64url');
@@ -50,11 +52,20 @@ export class IngredientsService {
           { name: { contains: query.q, mode: 'insensitive' } },
           { brand: { contains: query.q, mode: 'insensitive' } },
           { qualityNote: { contains: query.q, mode: 'insensitive' } },
+          { additionalNote: { contains: query.q, mode: 'insensitive' } },
         ];
       }
-      if (query.general === 'true') where.isGeneral = true;
+      if (query.general === 'true') {
+        where.isGeneral = true;
+        where.taxonomies = { none: {} };
+      }
       if (query.taxonomyId) where.taxonomies = { some: { taxonomyId: query.taxonomyId } };
       if (query.foodId) where.foods = { some: { foodId: query.foodId } };
+      if (query.badgeId === 'NONE') {
+        where.badges = { none: {} };
+      } else if (query.badgeId) {
+        where.badges = { some: { badgeId: query.badgeId } };
+      }
 
       return this.prisma.ingredient.findMany({
         where,
@@ -64,7 +75,14 @@ export class IngredientsService {
     });
   }
 
-  private async syncRelations(tx: any, ingredientId: string, userId: string, taxonomyIds?: string[], foodIds?: string[]) {
+  private async syncRelations(
+    tx: any,
+    ingredientId: string,
+    userId: string,
+    taxonomyIds?: string[],
+    foodIds?: string[],
+    badgeIds?: string[],
+  ) {
     if (taxonomyIds !== undefined) {
       await tx.ingredientTaxonomy.deleteMany({ where: { ingredientId } });
       if (taxonomyIds.length) {
@@ -83,14 +101,33 @@ export class IngredientsService {
         }
       }
     }
+    if (badgeIds !== undefined) {
+      await tx.ingredientBadge.deleteMany({ where: { ingredientId } });
+      const uniqueBadgeIds = Array.from(new Set(badgeIds)).filter(Boolean);
+      if (uniqueBadgeIds.length) {
+        const ownedBadges = await tx.itemBadge.findMany({
+          where: { id: { in: uniqueBadgeIds }, userId },
+          select: { id: true },
+        });
+        if (ownedBadges.length) {
+          await tx.ingredientBadge.createMany({
+            data: ownedBadges.map((b: { id: string }) => ({ ingredientId, badgeId: b.id })),
+            skipDuplicates: true,
+          });
+        }
+      }
+    }
   }
 
   async create(userId: string, dto: CreateIngredientDto) {
-    const { taxonomyIds = [], foodIds = [], listId: requestedListId, ...data } = dto;
+    const { taxonomyIds = [], foodIds = [], badgeIds = [], listId: requestedListId, ...data } = dto;
     const listId = await this.listsService.resolveListId(userId, requestedListId);
+    const resolvedGeneral = taxonomyIds.length > 0 ? false : (data.isGeneral ?? true);
     const created = await this.prisma.$transaction(async (tx) => {
-      const ingredient = await tx.ingredient.create({ data: { ...data, userId, listId } });
-      await this.syncRelations(tx, ingredient.id, userId, taxonomyIds, foodIds);
+      const ingredient = await tx.ingredient.create({
+        data: { ...data, isGeneral: resolvedGeneral, userId, listId },
+      });
+      await this.syncRelations(tx, ingredient.id, userId, taxonomyIds, foodIds, badgeIds);
       if (data.lastPrice != null) {
         await tx.ingredientPriceLog.create({
           data: { ingredientId: ingredient.id, price: data.lastPrice, unit: data.priceUnit || data.unit },
@@ -114,14 +151,17 @@ export class IngredientsService {
     const existing = await this.prisma.ingredient.findFirst({ where: { id, userId } });
     if (!existing) throw new NotFoundException('Ingredient not found');
 
-    const { taxonomyIds, foodIds, ...data } = dto;
+    const { taxonomyIds, foodIds, badgeIds, ...data } = dto;
     const updateData: any = { ...data };
-    if (existing.scopedFoodId && dto.isGeneral === true) {
+    if (taxonomyIds !== undefined && taxonomyIds.length > 0) {
+      updateData.isGeneral = false;
+    }
+    if (existing.scopedFoodId && updateData.isGeneral === true) {
       updateData.scopedFoodId = null;
     }
     const updated = await this.prisma.$transaction(async (tx) => {
       await tx.ingredient.update({ where: { id }, data: updateData });
-      await this.syncRelations(tx, id, userId, taxonomyIds, foodIds);
+      await this.syncRelations(tx, id, userId, taxonomyIds, foodIds, badgeIds);
       return tx.ingredient.findUnique({ where: { id }, include: INCLUDE_RELATIONS });
     });
     await this.invalidateAfterMutation(userId);

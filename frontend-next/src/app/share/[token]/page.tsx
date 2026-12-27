@@ -80,7 +80,7 @@ export default function SharedFoodPage() {
       <header className="flex items-center justify-between border-b border-hairline py-4">
         <Link href="/" className="inline-flex items-center gap-1.5 text-xs font-medium text-ink-secondary hover:text-ink">
           <ArrowLeft className="h-3.5 w-3.5" strokeWidth={1.5} />
-          Bajar Tracker
+          বাজার ট্র্যাকার
         </Link>
         <span className="text-[11px] font-medium uppercase tracking-wider text-ink-secondary">Shared food</span>
       </header>

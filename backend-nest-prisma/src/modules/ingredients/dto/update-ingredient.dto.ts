@@ -1,5 +1,11 @@
 import { IsArray, IsBoolean, IsNumber, IsOptional, IsString, Min, MinLength } from 'class-validator';
-import { Type } from 'class-transformer';
+import { Transform } from 'class-transformer';
+
+const toNullableNumber = ({ value }: { value: unknown }) => {
+  if (value === undefined) return undefined;
+  if (value === null || value === '') return null;
+  return Number(value);
+};
 
 export class UpdateIngredientDto {
   @IsOptional()
@@ -16,7 +22,11 @@ export class UpdateIngredientDto {
   qualityNote?: string | null;
 
   @IsOptional()
-  @Type(() => Number)
+  @IsString()
+  additionalNote?: string | null;
+
+  @IsOptional()
+  @Transform(toNullableNumber)
   @IsNumber()
   @Min(0)
   defaultQty?: number | null;
@@ -26,13 +36,25 @@ export class UpdateIngredientDto {
   unit?: string | null;
 
   @IsOptional()
-  @Type(() => Number)
+  @Transform(toNullableNumber)
+  @IsNumber()
+  @Min(0)
+  askingPrice?: number | null;
+
+  @IsOptional()
+  @Transform(toNullableNumber)
+  @IsNumber()
+  @Min(0)
+  lastPrice?: number | null;
+
+  @IsOptional()
+  @Transform(toNullableNumber)
   @IsNumber()
   @Min(0)
   minPrice?: number | null;
 
   @IsOptional()
-  @Type(() => Number)
+  @Transform(toNullableNumber)
   @IsNumber()
   @Min(0)
   maxPrice?: number | null;
@@ -54,4 +76,9 @@ export class UpdateIngredientDto {
   @IsArray()
   @IsString({ each: true })
   foodIds?: string[];
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  badgeIds?: string[];
 }

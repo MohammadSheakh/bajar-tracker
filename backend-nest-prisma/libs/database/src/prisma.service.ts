@@ -8,7 +8,12 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
   private readonly logger = new Logger(PrismaService.name);
 
   constructor() {
-    super();
+    super({
+      transactionOptions: {
+        maxWait: 10000,
+        timeout: 20000,
+      },
+    });
     // Retry transient Neon serverless idle/network hiccups with backoff WITHOUT tearing down
     // the shared query engine for concurrent in-flight requests.
     this.$use(async (params, next) => {

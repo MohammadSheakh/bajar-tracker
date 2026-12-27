@@ -3,6 +3,7 @@ import type {
   AuthUser,
   BajarList,
   BajarTaxonomy,
+  BadgeTone,
   ExploreListsResponse,
   ExploreResponse,
   FoodItem,
@@ -10,6 +11,7 @@ import type {
   ImportSummaryCounts,
   ImportToListResponse,
   IngredientItem,
+  ItemBadge,
   SharedFoodResponse,
   SharedIngredientItem,
   TaxonomyType,
@@ -21,11 +23,11 @@ const TOKEN_KEY = 'bajar_access_token';
 const USER_KEY = 'bajar_auth_user_v1';
 
 export class ApiError extends Error {
-  constructor(
-    message: string,
-    public readonly status: number,
-  ) {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
     super(message);
+    this.status = status;
   }
 }
 
@@ -109,7 +111,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 function normalizePublicIngredient(ing: any): SharedIngredientItem {
   return {
     ...ing,
+    additionalNote: ing.additionalNote ?? null,
     defaultQty: ing.defaultQty != null ? Number(ing.defaultQty) : null,
+    askingPrice: ing.askingPrice != null ? Number(ing.askingPrice) : null,
     lastPrice: ing.lastPrice != null ? Number(ing.lastPrice) : null,
     minPrice: ing.minPrice != null ? Number(ing.minPrice) : null,
     maxPrice: ing.maxPrice != null ? Number(ing.maxPrice) : null,
@@ -134,14 +138,29 @@ function normalizeFood(raw: any): FoodItem {
 }
 
 function normalizeIngredient(raw: any): IngredientItem {
+  const badges: ItemBadge[] = (raw.badges || [])
+    .map((entry: any) => entry.badge || entry)
+    .filter((b: any) => b && b.id && b.name)
+    .map((b: any) => ({
+      id: b.id,
+      name: b.name,
+      slug: b.slug,
+      tone: b.tone,
+      sortOrder: b.sortOrder,
+    }));
+
   return {
     id: raw.id,
     scopedFoodId: raw.scopedFoodId ?? null,
+    badgeIds: (raw.badges || []).map((b: any) => b.badgeId || b.badge?.id || b.id).filter(Boolean),
+    badges,
     name: raw.name,
     brand: raw.brand,
     qualityNote: raw.qualityNote,
+    additionalNote: raw.additionalNote ?? null,
     defaultQty: raw.defaultQty != null ? Number(raw.defaultQty) : null,
     unit: raw.unit,
+    askingPrice: raw.askingPrice != null ? Number(raw.askingPrice) : null,
     lastPrice: raw.lastPrice != null ? Number(raw.lastPrice) : null,
     minPrice: raw.minPrice != null ? Number(raw.minPrice) : null,
     maxPrice: raw.maxPrice != null ? Number(raw.maxPrice) : null,
@@ -175,6 +194,11 @@ export const api = {
     return me;
   },
   logout: () => clearStoredToken(),
+
+  getBadges: () => request<ItemBadge[]>('/badges'),
+  createBadge: (body: { name: string; tone?: BadgeTone }) =>
+    request<ItemBadge>('/badges', { method: 'POST', body: JSON.stringify(body) }),
+  deleteBadge: (id: string) => request<{ id: string; deleted: boolean }>(`/badges/${id}`, { method: 'DELETE' }),
 
   getLists: () => request<BajarList[]>('/lists'),
   getImportLibrary: (excludeListId?: string) =>
@@ -311,17 +335,33 @@ export const api = {
     name: string;
     brand?: string;
     qualityNote?: string;
+    additionalNote?: string;
     defaultQty?: number;
     unit?: string;
+    askingPrice?: number;
     lastPrice?: number;
     isGeneral: boolean;
     taxonomyIds: string[];
     foodIds: string[];
     listId?: string;
+    badgeIds?: string[];
   }) => normalizeIngredient(await request<any>('/ingredients', { method: 'POST', body: JSON.stringify(body) })),
   updateIngredient: async (
     id: string,
-    body: { name?: string; brand?: string | null; qualityNote?: string | null; isGeneral?: boolean; taxonomyIds?: string[]; foodIds?: string[] },
+    body: {
+      name?: string;
+      brand?: string | null;
+      qualityNote?: string | null;
+      additionalNote?: string | null;
+      defaultQty?: number | null;
+      unit?: string | null;
+      askingPrice?: number | null;
+      lastPrice?: number | null;
+      isGeneral?: boolean;
+      taxonomyIds?: string[];
+      foodIds?: string[];
+      badgeIds?: string[];
+    },
   ) => normalizeIngredient(await request<any>(`/ingredients/${id}`, { method: 'PATCH', body: JSON.stringify(body) })),
   updatePrice: async (id: string, body: { price: number; unit?: string; marketNote?: string }) =>
     normalizeIngredient(await request<any>(`/ingredients/${id}/price`, { method: 'PATCH', body: JSON.stringify(body) })),

@@ -15,6 +15,10 @@ export class CreateIngredientDto {
   qualityNote?: string;
 
   @IsOptional()
+  @IsString()
+  additionalNote?: string;
+
+  @IsOptional()
   @Type(() => Number)
   @IsNumber()
   @Min(0)
@@ -23,6 +27,12 @@ export class CreateIngredientDto {
   @IsOptional()
   @IsString()
   unit?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  askingPrice?: number;
 
   @IsOptional()
   @Type(() => Number)
@@ -63,4 +73,9 @@ export class CreateIngredientDto {
   @IsOptional()
   @IsString()
   listId?: string;
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  badgeIds?: string[];
 }

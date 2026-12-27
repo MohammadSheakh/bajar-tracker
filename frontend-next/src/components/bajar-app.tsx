@@ -1,11 +1,17 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, Check, Copy, Download, Globe, LogOut, Pencil, Plus, RefreshCw, Search, Settings, Share2, Trash2, WifiOff, X } from 'lucide-react';
+import { ArrowLeft, Check, Copy, Download, Globe, LogOut, Pencil, Plus, RefreshCw, Search, Share2, Trash2, WifiOff, X } from 'lucide-react';
 import { ConfirmDeleteDialog } from '@/components/confirm-delete-dialog';
 import { GoogleSignInButton } from '@/components/google-sign-in-button';
 import { ExploreView } from '@/components/explore-view';
 import { InfiniteScrollDock } from '@/components/infinite-scroll-dock';
+import { IngredientFormFields } from '@/components/ingredient-form-fields';
+import {
+  BadgeFilterDropdown,
+  ItemBadgePill,
+  resolveItemBadges,
+} from '@/components/item-badge';
 import {
   OptionStrip,
   type OptionsLayoutMode,
@@ -30,7 +36,7 @@ import {
 import { formatPrice } from '@/lib/format';
 import { type SyncSnapshot, isLocalId, makeLocalId, offlineSync } from '@/lib/offline-sync';
 import { ListImportPicker } from '@/components/list-import-picker';
-import type { AuthUser, BajarList, BajarTaxonomy, FoodItem, ImportLibraryList, IngredientItem, PriceLog, TaxonomyType } from '@/lib/types';
+import type { AuthUser, BajarList, BajarTaxonomy, BadgeTone, FoodItem, ImportLibraryList, IngredientItem, ItemBadge, PriceLog, TaxonomyType } from '@/lib/types';
 
 type DrawerMode =
   | null
@@ -50,7 +56,8 @@ type DeleteTarget =
   | { kind: 'group'; group: BajarTaxonomy }
   | { kind: 'food'; food: FoodItem }
   | { kind: 'item'; item: IngredientItem }
-  | { kind: 'priceLog'; item: IngredientItem; log: PriceLog };
+  | { kind: 'priceLog'; item: IngredientItem; log: PriceLog }
+  | { kind: 'badge'; badge: ItemBadge };
 
 interface ListCacheBundle {
   taxonomies: BajarTaxonomy[];
@@ -71,6 +78,7 @@ export default function BajarApp() {
   const [taxonomies, setTaxonomies] = useState<BajarTaxonomy[]>([]);
   const [foods, setFoods] = useState<FoodItem[]>([]);
   const [items, setItems] = useState<IngredientItem[]>([]);
+  const [badges, setBadges] = useState<ItemBadge[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -84,6 +92,7 @@ export default function BajarApp() {
   const [query, setQuery] = useState('');
   const [exploreQuery, setExploreQuery] = useState('');
   const [activeFilter, setActiveFilter] = useState<string>('ALL');
+  const [badgeFilter, setBadgeFilter] = useState<string>('ALL');
   const [myStartPage, setMyStartPage] = useState(1);
   const [myEndPage, setMyEndPage] = useState(1);
   const [drawerMode, setDrawerMode] = useState<DrawerMode>(null);
@@ -104,10 +113,13 @@ export default function BajarApp() {
   const [ingName, setIngName] = useState('');
   const [ingBrand, setIngBrand] = useState('');
   const [ingNote, setIngNote] = useState('');
+  const [ingAdditionalNote, setIngAdditionalNote] = useState('');
   const [ingQty, setIngQty] = useState('');
   const [ingUnit, setIngUnit] = useState('');
+  const [ingAskingPrice, setIngAskingPrice] = useState('');
   const [ingPrice, setIngPrice] = useState('');
   const [ingGeneral, setIngGeneral] = useState(true);
+  const [ingBadgeIds, setIngBadgeIds] = useState<string[]>([]);
   const [ingTaxIds, setIngTaxIds] = useState<string[]>([]);
   const [ingFoodIds, setIngFoodIds] = useState<string[]>([]);
 
@@ -135,26 +147,59 @@ export default function BajarApp() {
   const [editIngName, setEditIngName] = useState('');
   const [editIngBrand, setEditIngBrand] = useState('');
   const [editIngNote, setEditIngNote] = useState('');
+  const [editIngAdditionalNote, setEditIngAdditionalNote] = useState('');
+  const [editIngQty, setEditIngQty] = useState('');
+  const [editIngUnit, setEditIngUnit] = useState('');
+  const [editIngAskingPrice, setEditIngAskingPrice] = useState('');
+  const [editIngBuyingPrice, setEditIngBuyingPrice] = useState('');
   const [editIngGeneral, setEditIngGeneral] = useState(true);
+  const [editIngBadgeIds, setEditIngBadgeIds] = useState<string[]>([]);
   const [editIngTaxIds, setEditIngTaxIds] = useState<string[]>([]);
-  const [editIngFoodIds, setEditIngFoodIds] = useState<string[]>([]);
 
   const activeListIdRef = useRef<string>('');
   const taxonomiesRef = useRef<BajarTaxonomy[]>([]);
   const foodsRef = useRef<FoodItem[]>([]);
   const itemsRef = useRef<IngredientItem[]>([]);
+  const badgesRef = useRef<ItemBadge[]>([]);
   const filterByListRef = useRef<Record<string, string>>({});
   const loadSeqRef = useRef(0);
 
+  const normalizeCachedItem = (raw: IngredientItem): IngredientItem => {
+    const legacy = raw as IngredientItem & { badgeId?: string | null; badge?: ItemBadge | null };
+    const badges = Array.isArray(raw.badges)
+      ? raw.badges
+      : legacy.badge
+        ? [legacy.badge]
+        : [];
+    const badgeIds = Array.isArray(raw.badgeIds)
+      ? raw.badgeIds
+      : legacy.badgeId
+        ? [legacy.badgeId]
+        : badges.map((b) => b.id).filter(Boolean);
+    return {
+      ...raw,
+      badgeIds,
+      badges,
+      taxonomyIds: Array.isArray(raw.taxonomyIds) ? raw.taxonomyIds : [],
+      foodIds: Array.isArray(raw.foodIds) ? raw.foodIds : [],
+      priceHistory: Array.isArray(raw.priceHistory) ? raw.priceHistory : [],
+    };
+  };
+
   const setListBundleState = useCallback((targetListId: string, bundle: ListCacheBundle, persist = true) => {
-    taxonomiesRef.current = bundle.taxonomies;
-    foodsRef.current = bundle.foods;
-    itemsRef.current = bundle.items;
-    setTaxonomies(bundle.taxonomies);
-    setFoods(bundle.foods);
-    setItems(bundle.items);
+    const normalizedItems = (bundle.items || []).map(normalizeCachedItem);
+    taxonomiesRef.current = bundle.taxonomies || [];
+    foodsRef.current = bundle.foods || [];
+    itemsRef.current = normalizedItems;
+    setTaxonomies(taxonomiesRef.current);
+    setFoods(foodsRef.current);
+    setItems(normalizedItems);
     if (persist && targetListId) {
-      clientCache.set(CACHE_KEYS.listBundle(targetListId), bundle, DEFAULT_LIST_STALE_MS);
+      clientCache.set(
+        CACHE_KEYS.listBundle(targetListId),
+        { taxonomies: taxonomiesRef.current, foods: foodsRef.current, items: normalizedItems },
+        DEFAULT_LIST_STALE_MS,
+      );
     }
   }, []);
 
@@ -209,6 +254,22 @@ export default function BajarApp() {
     }
   }, []);
 
+  const setBadgesState = useCallback((next: ItemBadge[], persist = true) => {
+    badgesRef.current = next;
+    setBadges(next);
+    if (persist) {
+      clientCache.set(CACHE_KEYS.badges, next, DEFAULT_LIST_STALE_MS);
+    }
+  }, []);
+
+  const mutateBadges = useCallback(
+    (updater: (prev: ItemBadge[]) => ItemBadge[]) => {
+      const next = updater(badgesRef.current);
+      setBadgesState(next, true);
+    },
+    [setBadgesState],
+  );
+
   const handleSessionReset = useCallback((err?: unknown) => {
     if (err instanceof ApiError && err.status === 401) {
       offlineSync.clearCurrentScope();
@@ -222,9 +283,12 @@ export default function BajarApp() {
       taxonomiesRef.current = [];
       foodsRef.current = [];
       itemsRef.current = [];
+      badgesRef.current = [];
       setTaxonomies([]);
       setFoods([]);
       setItems([]);
+      setBadges([]);
+      setBadgeFilter('ALL');
       setDrawerMode(null);
       return true;
     }
@@ -247,6 +311,7 @@ export default function BajarApp() {
       setError(null);
 
       const cachedLists = force && !hasPending ? null : clientCache.get<BajarList[]>(CACHE_KEYS.lists);
+      const cachedBadges = force && !hasPending ? null : clientCache.get<ItemBadge[]>(CACHE_KEYS.badges);
       const cachedPrefId = preferredListId || activeListIdRef.current || clientCache.get<string>(CACHE_KEYS.activeListId)?.data || '';
       const warmListId = cachedLists?.data?.length
         ? resolveTargetListId(cachedLists.data, cachedPrefId)
@@ -259,13 +324,22 @@ export default function BajarApp() {
       if (cachedLists?.data?.length) {
         setLists(cachedLists.data);
       }
+      if (cachedBadges?.data) {
+        setBadgesState(cachedBadges.data, false);
+      }
 
       if (cachedBundle && warmListId) {
         activeListIdRef.current = warmListId;
         setActiveListId(warmListId);
         setListBundleState(warmListId, cachedBundle.data, false);
         setLoading(false);
-        if (hasPending || ((!cachedLists || !cachedLists.isStale) && !cachedBundle.isStale)) {
+        if (
+          hasPending ||
+          ((!cachedLists || !cachedLists.isStale) &&
+            !cachedBundle.isStale &&
+            cachedBadges &&
+            !cachedBadges.isStale)
+        ) {
           return;
         }
       } else if (hasPending) {
@@ -315,16 +389,20 @@ export default function BajarApp() {
         if (freshBundleHit) {
           setListBundleState(currentId, freshBundleHit.data, false);
           setLoading(false);
-          if (!freshBundleHit.isStale) return;
+          if (!freshBundleHit.isStale && cachedBadges && !cachedBadges.isStale) return;
         }
 
-        const [taxData, foodData, ingData] = await Promise.all([
+        const [taxData, foodData, ingData, badgeData] = await Promise.all([
           api.getTaxonomies(currentId),
           api.getFoods(currentId),
           api.getIngredients(currentId),
+          cachedBadges && !cachedBadges.isStale && !force
+            ? Promise.resolve(cachedBadges.data)
+            : api.getBadges(),
         ]);
         if (reqSeq !== loadSeqRef.current) return;
 
+        setBadgesState(badgeData, true);
         setListBundleState(currentId, { taxonomies: taxData, foods: foodData, items: ingData });
       } catch (err: any) {
         if (reqSeq !== loadSeqRef.current) return;
@@ -344,7 +422,7 @@ export default function BajarApp() {
         }
       }
     },
-    [handleSessionReset, setListBundleState],
+    [handleSessionReset, setBadgesState, setListBundleState],
   );
 
   const syncNow = useCallback(async () => {
@@ -508,9 +586,12 @@ export default function BajarApp() {
     taxonomiesRef.current = [];
     foodsRef.current = [];
     itemsRef.current = [];
+    badgesRef.current = [];
     setTaxonomies([]);
     setFoods([]);
     setItems([]);
+    setBadges([]);
+    setBadgeFilter('ALL');
     setDrawerMode(null);
     setSelectedItem(null);
     setSelectedFood(null);
@@ -525,28 +606,37 @@ export default function BajarApp() {
     [taxonomies, activeFilter],
   );
 
-  const filtered = useMemo(() => {
+  const baseFiltered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return items.filter((item) => {
       const matchesFilter = activeFood
         ? item.foodIds.includes(activeFood.id) || item.scopedFoodId === activeFood.id
         : !item.scopedFoodId &&
-          (activeFilter === 'ALL' ||
-            (activeFilter === 'GENERAL' && item.isGeneral) ||
-            item.taxonomyIds.includes(activeFilter));
+        (activeFilter === 'ALL' ||
+          (activeFilter === 'GENERAL' && item.isGeneral && item.taxonomyIds.length === 0) ||
+          item.taxonomyIds.includes(activeFilter));
       const matchesQuery =
         !q ||
         item.name.toLowerCase().includes(q) ||
         item.brand?.toLowerCase().includes(q) ||
-        item.qualityNote?.toLowerCase().includes(q);
+        item.qualityNote?.toLowerCase().includes(q) ||
+        item.additionalNote?.toLowerCase().includes(q);
       return matchesFilter && matchesQuery;
     });
   }, [items, activeFilter, activeFood, query]);
 
+  const filtered = useMemo(() => {
+    if (badgeFilter === 'ALL') return baseFiltered;
+    if (badgeFilter === 'NONE') {
+      return baseFiltered.filter((item) => resolveItemBadges(item, badges).length === 0);
+    }
+    return baseFiltered.filter((item) => resolveItemBadges(item, badges).some((b) => b.id === badgeFilter));
+  }, [baseFiltered, badgeFilter, badges]);
+
   useEffect(() => {
     setMyStartPage(1);
     setMyEndPage(1);
-  }, [activeFilter, query, viewMode]);
+  }, [activeFilter, badgeFilter, query, viewMode]);
 
   const myTotalPages = Math.max(1, Math.ceil(filtered.length / MY_PAGE_SIZE));
   const safeMyStart = Math.min(myStartPage, myTotalPages);
@@ -715,11 +805,15 @@ export default function BajarApp() {
     setIngName('');
     setIngBrand('');
     setIngNote('');
+    setIngAdditionalNote('');
     setIngQty('');
     setIngUnit('');
+    setIngAskingPrice('');
     setIngPrice('');
-    setIngGeneral(true);
-    setIngTaxIds([]);
+    const preselectedTaxIds = !preselectedFoodId && activeGroup ? [activeGroup.id] : [];
+    setIngTaxIds(preselectedTaxIds);
+    setIngGeneral(preselectedTaxIds.length === 0);
+    setIngBadgeIds([]);
     setIngFoodIds(preselectedFoodId ? [preselectedFoodId] : []);
     setDrawerMode('ingredient');
   };
@@ -774,16 +868,22 @@ export default function BajarApp() {
   };
 
   const openItemDetail = (item: IngredientItem) => {
-    setSelectedItem(item);
+    const normalized = normalizeCachedItem(item);
+    setSelectedItem(normalized);
     setItemTab('price');
-    setNewPrice(item.lastPrice?.toString() || '');
+    setNewPrice(normalized.lastPrice?.toString() || '');
     setNewMarketNote('');
-    setEditIngName(item.name);
-    setEditIngBrand(item.brand || '');
-    setEditIngNote(item.qualityNote || '');
-    setEditIngGeneral(item.isGeneral);
-    setEditIngTaxIds(item.taxonomyIds);
-    setEditIngFoodIds(item.foodIds);
+    setEditIngName(normalized.name);
+    setEditIngBrand(normalized.brand || '');
+    setEditIngNote(normalized.qualityNote || '');
+    setEditIngAdditionalNote(normalized.additionalNote || '');
+    setEditIngQty(normalized.defaultQty != null ? String(normalized.defaultQty) : '');
+    setEditIngUnit(normalized.unit || '');
+    setEditIngAskingPrice(normalized.askingPrice != null ? String(normalized.askingPrice) : '');
+    setEditIngBuyingPrice(normalized.lastPrice != null ? String(normalized.lastPrice) : '');
+    setEditIngGeneral(normalized.isGeneral);
+    setEditIngBadgeIds(normalized.badgeIds);
+    setEditIngTaxIds(normalized.taxonomyIds);
     setDrawerMode('itemDetail');
   };
 
@@ -889,11 +989,15 @@ export default function BajarApp() {
           nextItems.unshift({
             id: makeLocalId('ing'),
             listId: targetListId,
+            badgeIds: [],
+            badges: [],
             name: item.name,
             brand: item.brand,
             qualityNote: item.qualityNote,
+            additionalNote: item.additionalNote ?? null,
             defaultQty: item.defaultQty,
             unit: item.unit,
+            askingPrice: item.askingPrice ?? null,
             lastPrice: item.lastPrice,
             priceUnit: item.priceUnit,
             isGeneral: item.isGeneral,
@@ -1028,7 +1132,7 @@ export default function BajarApp() {
       clientCache.markStalePrefix('explore:lists:');
       setImportStatusMessage(
         formatImportSummary(res.imported) ||
-          'Selected items, foods, and groups are already present in this list.',
+        'Selected items, foods, and groups are already present in this list.',
       );
       setDrawerMode(null);
       await loadAll(activeListId, { force: true });
@@ -1150,20 +1254,123 @@ export default function BajarApp() {
     }
   };
 
+  const handleCreateBadge = async (name: string, tone: BadgeTone = 'NEUTRAL'): Promise<ItemBadge | null> => {
+    const trimmed = name.trim();
+    if (!trimmed) return null;
+    const slug =
+      trimmed
+        .normalize('NFKC')
+        .toLowerCase()
+        .replace(new RegExp('[^\\p{L}\\p{N}]+', 'gu'), '-')
+        .replace(/^-+|-+$/g, '') || `badge-${Date.now()}`;
+
+    const duplicate = badges.find((b) => b.slug === slug);
+    if (duplicate) return duplicate;
+
+    const runOffline = () => {
+      const tempId = makeLocalId('badge');
+      const localBadge: ItemBadge = {
+        id: tempId,
+        name: trimmed,
+        slug,
+        tone,
+        sortOrder: badges.length,
+      };
+      mutateBadges((prev) => [...prev, localBadge]);
+      offlineSync.enqueue({ kind: 'createBadge', tempId, payload: { name: trimmed, tone } });
+      return localBadge;
+    };
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setIsOffline(true);
+      return runOffline();
+    }
+
+    try {
+      const created = await api.createBadge({ name: trimmed, tone });
+      setIsOffline(false);
+      mutateBadges((prev) => (prev.some((b) => b.id === created.id) ? prev : [...prev, created]));
+      return created;
+    } catch (err: any) {
+      if (isOfflineOrServerDown(err)) {
+        setIsOffline(true);
+        return runOffline();
+      }
+      throw err;
+    }
+  };
+
+  const handleDeleteBadge = async (badgeId: string) => {
+    const applyLocalDelete = () => {
+      mutateBadges((prev) => (prev || []).filter((b) => b.id !== badgeId));
+      mutateItems((prev) =>
+        (prev || []).map((item) => ({
+          ...item,
+          badgeIds: (item.badgeIds || []).filter((id) => id !== badgeId),
+          badges: (item.badges || []).filter((b) => b.id !== badgeId),
+        })),
+      );
+      setIngBadgeIds((prev) => (prev || []).filter((id) => id !== badgeId));
+      setEditIngBadgeIds((prev) => (prev || []).filter((id) => id !== badgeId));
+      setSelectedItem((prev) =>
+        prev
+          ? {
+              ...prev,
+              badgeIds: (prev.badgeIds || []).filter((id) => id !== badgeId),
+              badges: (prev.badges || []).filter((b) => b.id !== badgeId),
+            }
+          : null,
+      );
+      if (badgeFilter === badgeId) setBadgeFilter('ALL');
+    };
+
+    const runOffline = () => {
+      applyLocalDelete();
+      offlineSync.enqueue({ kind: 'deleteBadge', badgeId });
+    };
+
+    setSubmitting(true);
+    setError(null);
+    try {
+      if (shouldQueueOffline(badgeId)) {
+        runOffline();
+        return;
+      }
+      await api.deleteBadge(badgeId);
+      setIsOffline(false);
+      applyLocalDelete();
+    } catch (err: any) {
+      if (isOfflineOrServerDown(err)) {
+        setIsOffline(true);
+        runOffline();
+      } else {
+        handleActionError(err, 'Could not delete badge. Try again.');
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const handleCreateIngredient = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!ingName.trim()) return;
+    const chosenBadges = ingBadgeIds
+      .map((id) => badges.find((b) => b.id === id))
+      .filter((b): b is ItemBadge => Boolean(b));
     const payload = {
       name: ingName.trim(),
       brand: ingBrand.trim() || undefined,
       qualityNote: ingNote.trim() || undefined,
-      defaultQty: ingQty ? Number(ingQty) : undefined,
+      additionalNote: ingAdditionalNote.trim() || undefined,
+      defaultQty: ingQty.trim() ? Number(ingQty) : undefined,
       unit: ingUnit.trim() || undefined,
-      lastPrice: ingPrice ? Number(ingPrice) : undefined,
-      isGeneral: ingGeneral,
+      askingPrice: ingAskingPrice.trim() ? Number(ingAskingPrice) : undefined,
+      lastPrice: ingPrice.trim() ? Number(ingPrice) : undefined,
+      isGeneral: ingTaxIds.length > 0 ? false : ingGeneral,
       taxonomyIds: ingTaxIds,
       foodIds: ingFoodIds,
       listId: activeListId || undefined,
+      badgeIds: ingBadgeIds,
     };
 
     const runOffline = () => {
@@ -1173,11 +1380,15 @@ export default function BajarApp() {
         id: tempId,
         listId: payload.listId || null,
         scopedFoodId: null,
+        badgeIds: ingBadgeIds,
+        badges: chosenBadges,
         name: payload.name,
         brand: payload.brand || null,
         qualityNote: payload.qualityNote || null,
+        additionalNote: payload.additionalNote || null,
         defaultQty: payload.defaultQty ?? null,
         unit: payload.unit || null,
+        askingPrice: payload.askingPrice ?? null,
         lastPrice: payload.lastPrice ?? null,
         minPrice: null,
         maxPrice: null,
@@ -1198,7 +1409,12 @@ export default function BajarApp() {
     setSubmitting(true);
     setError(null);
     try {
-      if (shouldQueueOffline(activeListId) || ingTaxIds.some(isLocalId) || ingFoodIds.some(isLocalId)) {
+      if (
+        shouldQueueOffline(activeListId) ||
+        ingTaxIds.some(isLocalId) ||
+        ingFoodIds.some(isLocalId) ||
+        ingBadgeIds.some(isLocalId)
+      ) {
         runOffline();
         return;
       }
@@ -1350,14 +1566,14 @@ export default function BajarApp() {
         prev.map((f) =>
           f.id === selectedFood.id
             ? {
-                ...f,
-                name: payload.name,
-                notes: payload.notes || null,
-                youtubeUrls: payload.youtubeUrls,
-                taxonomyId: payload.taxonomyId,
-                isPublic: payload.isPublic,
-                exploreCategory: payload.exploreCategory,
-              }
+              ...f,
+              name: payload.name,
+              notes: payload.notes || null,
+              youtubeUrls: payload.youtubeUrls,
+              taxonomyId: payload.taxonomyId,
+              isPublic: payload.isPublic,
+              exploreCategory: payload.exploreCategory,
+            }
             : f,
         ),
       );
@@ -1521,20 +1737,20 @@ export default function BajarApp() {
         prev.map((item) =>
           item.id === selectedItem.id
             ? {
-                ...item,
-                lastPrice: payload.price,
-                priceUnit: payload.unit ?? item.priceUnit,
-                priceHistory: [
-                  {
-                    id: localLogId,
-                    price: payload.price,
-                    unit: payload.unit ?? item.unit,
-                    marketNote: payload.marketNote,
-                    recordedAt: today,
-                  },
-                  ...item.priceHistory,
-                ],
-              }
+              ...item,
+              lastPrice: payload.price,
+              priceUnit: payload.unit ?? item.priceUnit,
+              priceHistory: [
+                {
+                  id: localLogId,
+                  price: payload.price,
+                  unit: payload.unit ?? item.unit,
+                  marketNote: payload.marketNote,
+                  recordedAt: today,
+                },
+                ...item.priceHistory,
+              ],
+            }
             : item,
         ),
       );
@@ -1570,13 +1786,21 @@ export default function BajarApp() {
   const handleUpdateItemDetails = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedItem || !editIngName.trim()) return;
+    const chosenBadges = editIngBadgeIds
+      .map((id) => badges.find((b) => b.id === id))
+      .filter((b): b is ItemBadge => Boolean(b));
     const payload = {
       name: editIngName.trim(),
       brand: editIngBrand.trim() || null,
       qualityNote: editIngNote.trim() || null,
-      isGeneral: editIngGeneral,
+      additionalNote: editIngAdditionalNote.trim() || null,
+      defaultQty: editIngQty.trim() ? Number(editIngQty) : null,
+      unit: editIngUnit.trim() || null,
+      askingPrice: editIngAskingPrice.trim() ? Number(editIngAskingPrice) : null,
+      lastPrice: editIngBuyingPrice.trim() ? Number(editIngBuyingPrice) : null,
+      isGeneral: editIngTaxIds.length > 0 ? false : editIngGeneral,
       taxonomyIds: editIngTaxIds,
-      foodIds: editIngFoodIds,
+      badgeIds: editIngBadgeIds,
     };
 
     const runOffline = () => {
@@ -1584,15 +1808,21 @@ export default function BajarApp() {
         prev.map((item) =>
           item.id === selectedItem.id
             ? {
-                ...item,
-                name: payload.name,
-                brand: payload.brand,
-                qualityNote: payload.qualityNote,
-                isGeneral: payload.isGeneral,
-                scopedFoodId: item.scopedFoodId && payload.isGeneral ? null : item.scopedFoodId,
-                taxonomyIds: payload.taxonomyIds,
-                foodIds: payload.foodIds,
-              }
+              ...item,
+              name: payload.name,
+              brand: payload.brand,
+              qualityNote: payload.qualityNote,
+              additionalNote: payload.additionalNote,
+              defaultQty: payload.defaultQty,
+              unit: payload.unit,
+              askingPrice: payload.askingPrice,
+              lastPrice: payload.lastPrice,
+              badgeIds: editIngBadgeIds,
+              badges: chosenBadges,
+              isGeneral: payload.isGeneral,
+              scopedFoodId: item.scopedFoodId && payload.isGeneral ? null : item.scopedFoodId,
+              taxonomyIds: payload.taxonomyIds,
+            }
             : item,
         ),
       );
@@ -1607,7 +1837,7 @@ export default function BajarApp() {
       if (
         shouldQueueOffline(selectedItem.id) ||
         editIngTaxIds.some(isLocalId) ||
-        editIngFoodIds.some(isLocalId)
+        editIngBadgeIds.some(isLocalId)
       ) {
         runOffline();
         return;
@@ -1816,24 +2046,36 @@ export default function BajarApp() {
           confirmLabel: 'Delete entry',
         };
       }
+      case 'badge':
+        return {
+          title: `Delete badge "${deleteTarget.badge.name}"?`,
+          description:
+            'This removes this badge from all items that use it. Items themselves will remain in your lists.',
+          confirmLabel: 'Delete badge',
+        };
     }
   }, [deleteTarget, activeListId, items, foods.length, taxonomies]);
 
   const handleConfirmDelete = async () => {
     if (!deleteTarget) return;
     const target = deleteTarget;
-    if (target.kind === 'list') {
-      await handleDeleteList(target.list.id);
-    } else if (target.kind === 'group') {
-      await handleDeleteTaxonomy(target.group.id);
-    } else if (target.kind === 'food') {
-      await handleDeleteFood(target.food.id);
-    } else if (target.kind === 'item') {
-      await handleDeleteIngredient(target.item.id);
-    } else if (target.kind === 'priceLog') {
-      await handleDeletePriceLog(target.item.id, target.log.id);
+    try {
+      if (target.kind === 'list') {
+        await handleDeleteList(target.list.id);
+      } else if (target.kind === 'group') {
+        await handleDeleteTaxonomy(target.group.id);
+      } else if (target.kind === 'food') {
+        await handleDeleteFood(target.food.id);
+      } else if (target.kind === 'item') {
+        await handleDeleteIngredient(target.item.id);
+      } else if (target.kind === 'priceLog') {
+        await handleDeletePriceLog(target.item.id, target.log.id);
+      } else if (target.kind === 'badge') {
+        await handleDeleteBadge(target.badge.id);
+      }
+    } finally {
+      setDeleteTarget(null);
     }
-    setDeleteTarget(null);
   };
 
   if (authChecking) {
@@ -1872,10 +2114,19 @@ export default function BajarApp() {
     <main className="mx-auto min-h-screen max-w-xl bg-paper px-4 pb-28">
       <header className="sticky top-0 z-10 border-b border-hairline bg-paper py-4">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <div className="min-w-0">
-            <h1 className="text-xl font-semibold tracking-tight text-ink">Bajar Tracker</h1>
+          <button
+            type="button"
+            onClick={() => setViewMode((prev) => (prev === 'settings' ? 'my' : 'settings'))}
+            onCopy={(e) => e.preventDefault()}
+            onContextMenu={(e) => e.preventDefault()}
+            title="Open Settings"
+            aria-label="Open Settings"
+            style={{ WebkitUserSelect: 'none', WebkitTouchCallout: 'none' }}
+            className="min-w-0 select-none text-left transition-opacity hover:opacity-80"
+          >
+            <h1 className="text-xl font-semibold tracking-tight text-ink">বাজার ট্র্যাকার</h1>
             <p className="truncate text-xs text-ink-secondary">{user.name}</p>
-          </div>
+          </button>
           <div className="flex items-center gap-1.5">
             <PwaInstallButton />
             <Button variant="secondary" className="px-2.5 py-1.5 text-xs sm:px-3.5 sm:py-2 sm:text-sm" onClick={() => setDrawerMode('taxonomy')}>+ Group</Button>
@@ -1883,15 +2134,6 @@ export default function BajarApp() {
             <Button className="px-3 py-1.5 text-xs sm:px-4 sm:py-2 sm:text-sm" onClick={() => openCreateIngredient(viewMode === 'my' ? activeFood?.id : undefined)}>
               <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
               Item
-            </Button>
-            <Button
-              variant="ghost"
-              onClick={() => setViewMode((prev) => (prev === 'settings' ? 'my' : 'settings'))}
-              title="Settings"
-              aria-label="Settings"
-              className={viewMode === 'settings' ? 'bg-surface text-ink' : undefined}
-            >
-              <Settings className="h-4 w-4" strokeWidth={1.5} />
             </Button>
             <Button variant="ghost" onClick={handleLogout} title="Sign out" aria-label="Sign out">
               <LogOut className="h-4 w-4" strokeWidth={1.5} />
@@ -1914,18 +2156,16 @@ export default function BajarApp() {
               <button
                 type="button"
                 onClick={() => setViewMode('my')}
-                className={`rounded-full px-3 py-1.5 font-medium transition-colors ${
-                  viewMode === 'my' ? 'bg-ink text-white' : 'text-ink-secondary hover:text-ink'
-                }`}
+                className={`rounded-full px-3 py-1.5 font-medium transition-colors ${viewMode === 'my' ? 'bg-ink text-white' : 'text-ink-secondary hover:text-ink'
+                  }`}
               >
                 My list
               </button>
               <button
                 type="button"
                 onClick={() => setViewMode('explore')}
-                className={`rounded-full px-3 py-1.5 font-medium transition-colors ${
-                  viewMode === 'explore' ? 'bg-ink text-white' : 'text-ink-secondary hover:text-ink'
-                }`}
+                className={`rounded-full px-3 py-1.5 font-medium transition-colors ${viewMode === 'explore' ? 'bg-ink text-white' : 'text-ink-secondary hover:text-ink'
+                  }`}
               >
                 Explore
               </button>
@@ -1935,11 +2175,10 @@ export default function BajarApp() {
 
         {(isOffline || syncState.pendingCount > 0 || syncState.syncing || syncNotice) && (
           <div
-            className={`mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-ferio border px-3 py-2 text-xs ${
-              isOffline || syncState.pendingCount > 0
+            className={`mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-ferio border px-3 py-2 text-xs ${isOffline || syncState.pendingCount > 0
                 ? 'border-amber-200 bg-amber-50/80 text-amber-900'
                 : 'border-emerald-200 bg-emerald-50/70 text-emerald-800'
-            }`}
+              }`}
           >
             <div className="flex min-w-0 items-center gap-2">
               {syncState.syncing ? (
@@ -2001,11 +2240,10 @@ export default function BajarApp() {
                         key={l.id}
                         type="button"
                         onClick={() => handleSelectList(l.id)}
-                        className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
-                          active
+                        className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-3 py-1 text-xs font-medium transition-colors ${active
                             ? 'border-ink bg-ink text-white'
                             : 'border-hairline bg-surface text-ink-secondary hover:text-ink'
-                        }`}
+                          }`}
                       >
                         {l.name}
                         {l.isPublic && <Globe className="h-3 w-3 opacity-80" strokeWidth={1.5} />}
@@ -2100,11 +2338,10 @@ export default function BajarApp() {
                         key={f.id}
                         type="button"
                         onClick={() => setActiveFilter(f.id)}
-                        className={`shrink-0 whitespace-nowrap rounded-full border px-3 py-1 text-sm font-medium transition-colors ${
-                          active
+                        className={`shrink-0 whitespace-nowrap rounded-full border px-3 py-1 text-sm font-medium transition-colors ${active
                             ? 'border-ink bg-ink text-white'
                             : 'border-hairline bg-surface text-ink-secondary hover:text-ink'
-                        }`}
+                          }`}
                       >
                         {f.name}
                       </button>
@@ -2160,20 +2397,18 @@ export default function BajarApp() {
                   setOptionsLayout('wrap');
                   saveOptionsLayout('wrap');
                 }}
-                className={`rounded-ferio border p-4 text-left transition-colors ${
-                  optionsLayout === 'wrap'
+                className={`rounded-ferio border p-4 text-left transition-colors ${optionsLayout === 'wrap'
                     ? 'border-ink bg-surface'
                     : 'border-hairline bg-paper hover:border-ink/40'
-                }`}
+                  }`}
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-sm font-semibold text-ink">Flex wrap (Show all)</span>
                   <span
-                    className={`flex h-4 w-4 items-center justify-center rounded-full border ${
-                      optionsLayout === 'wrap'
+                    className={`flex h-4 w-4 items-center justify-center rounded-full border ${optionsLayout === 'wrap'
                         ? 'border-ink bg-ink text-white'
                         : 'border-hairline bg-paper text-transparent'
-                    }`}
+                      }`}
                   >
                     <Check className="h-2.5 w-2.5" strokeWidth={2} />
                   </span>
@@ -2189,20 +2424,18 @@ export default function BajarApp() {
                   setOptionsLayout('carousel');
                   saveOptionsLayout('carousel');
                 }}
-                className={`rounded-ferio border p-4 text-left transition-colors ${
-                  optionsLayout === 'carousel'
+                className={`rounded-ferio border p-4 text-left transition-colors ${optionsLayout === 'carousel'
                     ? 'border-ink bg-surface'
                     : 'border-hairline bg-paper hover:border-ink/40'
-                }`}
+                  }`}
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-sm font-semibold text-ink">Carousel (Arrow controls)</span>
                   <span
-                    className={`flex h-4 w-4 items-center justify-center rounded-full border ${
-                      optionsLayout === 'carousel'
+                    className={`flex h-4 w-4 items-center justify-center rounded-full border ${optionsLayout === 'carousel'
                         ? 'border-ink bg-ink text-white'
                         : 'border-hairline bg-paper text-transparent'
-                    }`}
+                      }`}
                   >
                     <Check className="h-2.5 w-2.5" strokeWidth={2} />
                   </span>
@@ -2280,183 +2513,231 @@ export default function BajarApp() {
       </div>
 
       <div className={viewMode === 'my' ? 'block' : 'hidden'}>
-          {activeGroup && (
-            <section className="flex items-center justify-between gap-2 border-b border-hairline py-2.5">
-              <div className="flex min-w-0 items-center gap-2">
-                <h2 className="truncate text-sm font-semibold text-ink">{activeGroup.name}</h2>
-                <span className="text-xs tabular-nums text-ink-secondary">
-                  {filtered.length} {filtered.length === 1 ? 'item' : 'items'}
-                </span>
-              </div>
-              <Button
-                variant="ghost"
-                onClick={() => setDeleteTarget({ kind: 'group', group: activeGroup })}
-                aria-label={`Delete group ${activeGroup.name}`}
-                className="text-xs text-rose-700 hover:bg-rose-50 hover:text-rose-800"
-              >
-                <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
-                Delete group
-              </Button>
-            </section>
-          )}
+        {!activeGroup && !activeFood && (baseFiltered.length > 0 || badgeFilter !== 'ALL') && (
+          <section className="flex flex-wrap items-center gap-2.5 border-b border-hairline py-2.5">
+            <div className="flex min-w-0 items-center gap-2">
+              <h2 className="truncate text-sm font-semibold text-ink">
+                {activeFilter === 'GENERAL' ? 'General' : 'All items'}
+              </h2>
+              <span className="shrink-0 text-xs tabular-nums text-ink-secondary">
+                {filtered.length} {filtered.length === 1 ? 'item' : 'items'}
+              </span>
+            </div>
+            <BadgeFilterDropdown
+              badges={badges}
+              selectedBadgeId={badgeFilter}
+              items={baseFiltered}
+              onChange={setBadgeFilter}
+              className="ml-auto"
+            />
+          </section>
+        )}
 
-          {activeFood && (
-            <section className="border-b border-hairline py-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h2 className="truncate text-base font-semibold text-ink">{activeFood.name}</h2>
-                    <span className="text-sm tabular-nums text-ink-secondary">
-                      {filtered.length} {filtered.length === 1 ? 'item' : 'items'}
+        {activeGroup && (
+          <section className="flex flex-wrap items-center gap-2.5 border-b border-hairline py-2.5">
+            <div className="flex min-w-0 items-center gap-2">
+              <h2 className="truncate text-sm font-semibold text-ink">{activeGroup.name}</h2>
+              <span className="shrink-0 text-xs tabular-nums text-ink-secondary">
+                {filtered.length} {filtered.length === 1 ? 'item' : 'items'}
+              </span>
+            </div>
+            <Button
+              variant="ghost"
+              onClick={() => setDeleteTarget({ kind: 'group', group: activeGroup })}
+              aria-label={`Delete group ${activeGroup.name}`}
+              className="px-2 py-1 text-xs text-rose-700 hover:bg-rose-50 hover:text-rose-800"
+            >
+              <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+              Delete group
+            </Button>
+            <BadgeFilterDropdown
+              badges={badges}
+              selectedBadgeId={badgeFilter}
+              items={baseFiltered}
+              onChange={setBadgeFilter}
+              className="ml-auto"
+            />
+          </section>
+        )}
+
+        {activeFood && (
+          <section className="border-b border-hairline py-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="truncate text-base font-semibold text-ink">{activeFood.name}</h2>
+                  <span className="text-sm tabular-nums text-ink-secondary">
+                    {filtered.length} {filtered.length === 1 ? 'item' : 'items'}
+                  </span>
+                  {activeFood.isPublic && (
+                    <span className="rounded-full border border-hairline bg-surface px-2.5 py-0.5 text-xs font-medium text-ink-secondary">
+                      Explore
                     </span>
-                    {activeFood.isPublic && (
-                      <span className="rounded-full border border-hairline bg-surface px-2.5 py-0.5 text-xs font-medium text-ink-secondary">
-                        Explore
-                      </span>
-                    )}
-                    {activeFood.isShared && (
-                      <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-800">
-                        Shared
-                      </span>
-                    )}
-                    {(activeFood.ratingCount ?? 0) > 0 && (
-                      <StarRatingSummary
-                        averageRating={activeFood.averageRating}
-                        ratingCount={activeFood.ratingCount}
-                      />
-                    )}
-                  </div>
-                  {activeFood.notes && (
-                    <p className="mt-1 whitespace-pre-line text-sm text-ink-secondary">{activeFood.notes}</p>
+                  )}
+                  {activeFood.isShared && (
+                    <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-800">
+                      Shared
+                    </span>
+                  )}
+                  {(activeFood.ratingCount ?? 0) > 0 && (
+                    <StarRatingSummary
+                      averageRating={activeFood.averageRating}
+                      ratingCount={activeFood.ratingCount}
+                    />
                   )}
                 </div>
-
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <Button variant="secondary" onClick={() => openAssignFood(activeFood)}>
-                    Assign items
-                  </Button>
-                  <Button variant="secondary" onClick={() => openCreateIngredient(activeFood.id)}>
-                    <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
-                    New item
-                  </Button>
-                  <Button variant="secondary" onClick={() => openShareFood(activeFood)}>
-                    <Share2 className="h-3.5 w-3.5" strokeWidth={1.5} />
-                    Share
-                  </Button>
-                  <Button variant="ghost" onClick={() => openEditFood(activeFood)} title="Edit food" aria-label="Edit food">
-                    <Pencil className="h-3.5 w-3.5" strokeWidth={1.5} />
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    onClick={() => setDeleteTarget({ kind: 'food', food: activeFood })}
-                    title="Delete food"
-                    aria-label={`Delete food ${activeFood.name}`}
-                    className="text-ink-secondary hover:text-rose-700"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
-                  </Button>
-                </div>
+                {activeFood.notes && (
+                  <p className="mt-1 whitespace-pre-line text-sm text-ink-secondary">{activeFood.notes}</p>
+                )}
               </div>
-              <YoutubeRecipePreview youtubeUrls={activeFood.youtubeUrls} foodName={activeFood.name} />
-            </section>
-          )}
 
-      {error && (
-        <div className="mt-3 flex items-center justify-between gap-3 rounded-ferio border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
-          <span>{error}</span>
-          <div className="flex items-center gap-1">
-            <Button variant="ghost" onClick={() => loadAll(undefined, { force: true })}>Retry</Button>
-            <button type="button" onClick={() => setError(null)} className="text-rose-700" aria-label="Dismiss error">
-              <X className="h-3.5 w-3.5" strokeWidth={1.5} />
-            </button>
-          </div>
-        </div>
-      )}
-
-      <section className="divide-y divide-hairline">
-        {loading ? (
-          <p className="py-12 text-center text-sm text-ink-secondary">Loading ingredients...</p>
-        ) : filtered.length === 0 ? (
-          <div className="py-16 text-center">
-            <p className="text-sm text-ink-secondary">
-              {activeFood
-                ? `No items in ${activeFood.name} yet.`
-                : items.filter((i) => !i.scopedFoodId).length === 0 && foods.length === 0 && !query.trim()
-                  ? `No items or foods in ${activeList?.name || 'this list'} yet.`
-                  : 'No ingredients match this filter.'}
-            </p>
-            <div className="mt-4 flex flex-wrap justify-center gap-2">
-              {activeFood && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <BadgeFilterDropdown
+                  badges={badges}
+                  selectedBadgeId={badgeFilter}
+                  items={baseFiltered}
+                  onChange={setBadgeFilter}
+                  align="left"
+                />
                 <Button variant="secondary" onClick={() => openAssignFood(activeFood)}>
-                  Assign existing items
+                  Assign items
                 </Button>
-              )}
-              {!activeFood && lists.length > 1 && (
-                <Button variant="secondary" onClick={openImportToActiveList}>
-                  Import from list
+                <Button variant="secondary" onClick={() => openCreateIngredient(activeFood.id)}>
+                  <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  New item
                 </Button>
-              )}
-              {!activeFood && (
-                <>
-                  <Button variant="secondary" onClick={openCreateFood}>
-                    Create food
-                  </Button>
-                  <Button variant="secondary" onClick={() => setDrawerMode('taxonomy')}>
-                    Create group
-                  </Button>
-                </>
-              )}
-              <Button onClick={() => openCreateIngredient(activeFood?.id)}>
-                {activeFood ? 'Add new item' : 'Add item'}
-              </Button>
+                <Button variant="secondary" onClick={() => openShareFood(activeFood)}>
+                  <Share2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  Share
+                </Button>
+                <Button variant="ghost" onClick={() => openEditFood(activeFood)} title="Edit food" aria-label="Edit food">
+                  <Pencil className="h-3.5 w-3.5" strokeWidth={1.5} />
+                </Button>
+                <Button
+                  variant="ghost"
+                  onClick={() => setDeleteTarget({ kind: 'food', food: activeFood })}
+                  title="Delete food"
+                  aria-label={`Delete food ${activeFood.name}`}
+                  className="text-ink-secondary hover:text-rose-700"
+                >
+                  <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                </Button>
+              </div>
+            </div>
+            <YoutubeRecipePreview youtubeUrls={activeFood.youtubeUrls} foodName={activeFood.name} />
+          </section>
+        )}
+
+        {error && (
+          <div className="mt-3 flex items-center justify-between gap-3 rounded-ferio border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+            <span>{error}</span>
+            <div className="flex items-center gap-1">
+              <Button variant="ghost" onClick={() => loadAll(undefined, { force: true })}>Retry</Button>
+              <button type="button" onClick={() => setError(null)} className="text-rose-700" aria-label="Dismiss error">
+                <X className="h-3.5 w-3.5" strokeWidth={1.5} />
+              </button>
             </div>
           </div>
-        ) : (
-          visibleItems.map((item) => {
-            const priceText = formatPrice(item);
-            const qtyText = [item.defaultQty, item.unit].filter(Boolean).join(' ');
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => openItemDetail(item)}
-                className="flex w-full items-start justify-between gap-4 py-3.5 text-left transition-colors hover:bg-surface/60"
-              >
-                <div className="min-w-0">
-                  <p className="text-base font-medium text-ink">{item.name}</p>
-                  {(item.qualityNote || item.brand) && (
-                    <p className="mt-0.5 text-sm text-ink-secondary">
-                      {[item.qualityNote, item.brand].filter(Boolean).join(' · ')}
-                    </p>
-                  )}
-                </div>
-                <div className="shrink-0 text-right tabular-nums">
-                  {priceText && <p className="text-base font-medium text-ink">{priceText}</p>}
-                  {qtyText && <p className="text-sm text-ink-secondary">{qtyText}</p>}
-                </div>
-              </button>
-            );
-          })
         )}
-      </section>
 
-      {!loading && (
-        <InfiniteScrollDock
-          loadedCount={visibleItems.length}
-          totalCount={filtered.length}
-          startPage={safeMyStart}
-          endPage={safeMyEnd}
-          totalPages={myTotalPages}
-          hasMore={safeMyEnd < myTotalPages}
-          itemLabel="items"
-          onLoadMore={() => setMyEndPage((p) => Math.min(myTotalPages, p + 1))}
-          onJumpToPage={(page) => {
-            setMyStartPage(page);
-            setMyEndPage(page);
-            window.scrollTo({ top: 0, behavior: 'smooth' });
-          }}
-        />
-      )}
+        <section className="divide-y divide-hairline">
+          {loading ? (
+            <p className="py-12 text-center text-sm text-ink-secondary">Loading ingredients...</p>
+          ) : filtered.length === 0 ? (
+            <div className="py-16 text-center">
+              <p className="text-sm text-ink-secondary">
+                {activeFood
+                  ? `No items in ${activeFood.name} yet.`
+                  : items.filter((i) => !i.scopedFoodId).length === 0 && foods.length === 0 && !query.trim()
+                    ? `No items or foods in ${activeList?.name || 'this list'} yet.`
+                    : 'No ingredients match this filter.'}
+              </p>
+              <div className="mt-4 flex flex-wrap justify-center gap-2">
+                {activeFood && (
+                  <Button variant="secondary" onClick={() => openAssignFood(activeFood)}>
+                    Assign existing items
+                  </Button>
+                )}
+                {!activeFood && lists.length > 1 && (
+                  <Button variant="secondary" onClick={openImportToActiveList}>
+                    Import from list
+                  </Button>
+                )}
+                {!activeFood && (
+                  <>
+                    <Button variant="secondary" onClick={openCreateFood}>
+                      Create food
+                    </Button>
+                    <Button variant="secondary" onClick={() => setDrawerMode('taxonomy')}>
+                      Create group
+                    </Button>
+                  </>
+                )}
+                <Button onClick={() => openCreateIngredient(activeFood?.id)}>
+                  {activeFood ? 'Add new item' : 'Add item'}
+                </Button>
+              </div>
+            </div>
+          ) : (
+            visibleItems.map((item) => {
+              const priceText = formatPrice(item);
+              const qtyText = [item.defaultQty, item.unit].filter(Boolean).join(' ');
+              const itemBadges = resolveItemBadges(item, badges);
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => openItemDetail(item)}
+                  className="flex w-full items-start justify-between gap-4 py-3.5 text-left transition-colors hover:bg-surface/60"
+                >
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <p className="text-base font-medium text-ink">{item.name}</p>
+                      {itemBadges.map((b) => (
+                        <ItemBadgePill key={b.id} badge={b} />
+                      ))}
+                    </div>
+                    {(item.qualityNote || item.brand) && (
+                      <p className="mt-0.5 text-sm text-ink-secondary">
+                        {[item.qualityNote, item.brand].filter(Boolean).join(' · ')}
+                      </p>
+                    )}
+                    {item.additionalNote && (
+                      <p className="mt-0.5 whitespace-pre-line text-xs text-ink-secondary">
+                        {item.additionalNote}
+                      </p>
+                    )}
+                  </div>
+                  <div className="shrink-0 text-right tabular-nums">
+                    {priceText && <p className="text-base font-medium text-ink">{priceText}</p>}
+                    {item.askingPrice != null && (
+                      <p className="text-xs text-ink-secondary">Ask ৳{item.askingPrice}</p>
+                    )}
+                    {qtyText && <p className="text-sm text-ink-secondary">{qtyText}</p>}
+                  </div>
+                </button>
+              );
+            })
+          )}
+        </section>
+
+        {!loading && (
+          <InfiniteScrollDock
+            loadedCount={visibleItems.length}
+            totalCount={filtered.length}
+            startPage={safeMyStart}
+            endPage={safeMyEnd}
+            totalPages={myTotalPages}
+            hasMore={safeMyEnd < myTotalPages}
+            itemLabel="items"
+            onLoadMore={() => setMyEndPage((p) => Math.min(myTotalPages, p + 1))}
+            onJumpToPage={(page) => {
+              setMyStartPage(page);
+              setMyEndPage(page);
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+          />
+        )}
       </div>
 
       {drawerMode && (
@@ -2581,32 +2862,34 @@ export default function BajarApp() {
 
             {drawerMode === 'ingredient' && (
               <form onSubmit={handleCreateIngredient} className="space-y-3">
-                <Input required value={ingName} onChange={(e) => setIngName(e.target.value)} placeholder="Ingredient name (e.g. Dherosh)" />
-                <Input value={ingNote} onChange={(e) => setIngNote(e.target.value)} placeholder="Buying note (e.g. boti na baccha dekhe)" />
-                <div className="grid grid-cols-2 gap-3">
-                  <Input value={ingBrand} onChange={(e) => setIngBrand(e.target.value)} placeholder="Brand (optional)" />
-                  <Input value={ingPrice} onChange={(e) => setIngPrice(e.target.value)} type="number" placeholder="Price (BDT)" />
-                </div>
-                <div className="grid grid-cols-2 gap-3">
-                  <Input value={ingQty} onChange={(e) => setIngQty(e.target.value)} type="number" step="0.01" placeholder="Qty (e.g. 0.5)" />
-                  <Input value={ingUnit} onChange={(e) => setIngUnit(e.target.value)} placeholder="Unit (e.g. kg, dojon)" />
-                </div>
-                <label className="flex items-center gap-2 text-xs text-ink">
-                  <input type="checkbox" checked={ingGeneral} onChange={(e) => setIngGeneral(e.target.checked)} />
-                  Show under General section
-                </label>
-                {taxonomies.length > 0 && (
-                  <div>
-                    <p className="mb-1.5 text-[11px] font-medium uppercase tracking-wide text-ink-secondary">Groups</p>
-                    <div className="flex flex-wrap gap-1.5">
-                      {taxonomies.map((t) => (
-                        <button type="button" key={t.id} onClick={() => toggleId(ingTaxIds, t.id, setIngTaxIds)}>
-                          <Badge active={ingTaxIds.includes(t.id)}>{t.name}</Badge>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
+                <IngredientFormFields
+                  name={ingName}
+                  onChangeName={setIngName}
+                  buyingNote={ingNote}
+                  onChangeBuyingNote={setIngNote}
+                  brand={ingBrand}
+                  onChangeBrand={setIngBrand}
+                  qty={ingQty}
+                  onChangeQty={setIngQty}
+                  unit={ingUnit}
+                  onChangeUnit={setIngUnit}
+                  askingPrice={ingAskingPrice}
+                  onChangeAskingPrice={setIngAskingPrice}
+                  buyingPrice={ingPrice}
+                  onChangeBuyingPrice={setIngPrice}
+                  additionalNote={ingAdditionalNote}
+                  onChangeAdditionalNote={setIngAdditionalNote}
+                  badges={badges}
+                  badgeIds={ingBadgeIds}
+                  onChangeBadgeIds={setIngBadgeIds}
+                  onCreateBadge={handleCreateBadge}
+                  onRequestDeleteBadge={(badge) => setDeleteTarget({ kind: 'badge', badge })}
+                  isGeneral={ingGeneral}
+                  onChangeGeneral={setIngGeneral}
+                  taxonomies={taxonomies}
+                  taxonomyIds={ingTaxIds}
+                  onChangeTaxonomyIds={setIngTaxIds}
+                />
                 {foods.length > 0 && (
                   <div>
                     <p className="mb-1.5 text-[11px] font-medium uppercase tracking-wide text-ink-secondary">Foods</p>
@@ -2732,9 +3015,8 @@ export default function BajarApp() {
                               {item.brand ? <span className="text-ink-secondary"> · {item.brand}</span> : null}
                             </span>
                             <span
-                              className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
-                                checked ? 'border-ink bg-ink text-white' : 'border-hairline bg-paper'
-                              }`}
+                              className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${checked ? 'border-ink bg-ink text-white' : 'border-hairline bg-paper'
+                                }`}
                             >
                               {checked && <Check className="h-3 w-3" strokeWidth={2} />}
                             </span>
@@ -2804,9 +3086,8 @@ export default function BajarApp() {
                             )}
                           </div>
                           <span
-                            className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
-                              checked ? 'border-ink bg-ink text-white' : 'border-hairline bg-paper'
-                            }`}
+                            className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${checked ? 'border-ink bg-ink text-white' : 'border-hairline bg-paper'
+                              }`}
                           >
                             {checked && <Check className="h-3 w-3" strokeWidth={2} />}
                           </span>
@@ -2874,18 +3155,16 @@ export default function BajarApp() {
                   <button
                     type="button"
                     onClick={() => setItemTab('price')}
-                    className={`flex-1 rounded-[7px] py-1.5 font-medium transition-colors ${
-                      itemTab === 'price' ? 'bg-paper text-ink' : 'text-ink-secondary'
-                    }`}
+                    className={`flex-1 rounded-[7px] py-1.5 font-medium transition-colors ${itemTab === 'price' ? 'bg-paper text-ink' : 'text-ink-secondary'
+                      }`}
                   >
                     Price &amp; history
                   </button>
                   <button
                     type="button"
                     onClick={() => setItemTab('details')}
-                    className={`flex-1 rounded-[7px] py-1.5 font-medium transition-colors ${
-                      itemTab === 'details' ? 'bg-paper text-ink' : 'text-ink-secondary'
-                    }`}
+                    className={`flex-1 rounded-[7px] py-1.5 font-medium transition-colors ${itemTab === 'details' ? 'bg-paper text-ink' : 'text-ink-secondary'
+                      }`}
                   >
                     Edit details
                   </button>
@@ -2939,42 +3218,38 @@ export default function BajarApp() {
                   </form>
                 ) : (
                   <form onSubmit={handleUpdateItemDetails} className="space-y-3">
-                    <Input required value={editIngName} onChange={(e) => setEditIngName(e.target.value)} placeholder="Ingredient name" />
-                    <Input value={editIngNote} onChange={(e) => setEditIngNote(e.target.value)} placeholder="Buying note" />
-                    <Input value={editIngBrand} onChange={(e) => setEditIngBrand(e.target.value)} placeholder="Brand" />
-                    <label className="flex items-center gap-2 text-xs text-ink">
-                      <input type="checkbox" checked={editIngGeneral} onChange={(e) => setEditIngGeneral(e.target.checked)} />
-                      Show under General section
-                    </label>
-                    {selectedItem.scopedFoodId && (
-                      <p className="text-[11px] text-ink-secondary">
-                        Currently scoped to this food only. Enable above to also keep it in your general list.
-                      </p>
-                    )}
-                    {taxonomies.length > 0 && (
-                      <div>
-                        <p className="mb-1.5 text-[11px] font-medium uppercase tracking-wide text-ink-secondary">Groups</p>
-                        <div className="flex flex-wrap gap-1.5">
-                          {taxonomies.map((t) => (
-                            <button type="button" key={t.id} onClick={() => toggleId(editIngTaxIds, t.id, setEditIngTaxIds)}>
-                              <Badge active={editIngTaxIds.includes(t.id)}>{t.name}</Badge>
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                    {foods.length > 0 && (
-                      <div>
-                        <p className="mb-1.5 text-[11px] font-medium uppercase tracking-wide text-ink-secondary">Foods</p>
-                        <div className="flex flex-wrap gap-1.5">
-                          {foods.map((f) => (
-                            <button type="button" key={f.id} onClick={() => toggleId(editIngFoodIds, f.id, setEditIngFoodIds)}>
-                              <Badge active={editIngFoodIds.includes(f.id)}>{f.name}</Badge>
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    )}
+                    <IngredientFormFields
+                      name={editIngName}
+                      onChangeName={setEditIngName}
+                      namePlaceholder="Ingredient name"
+                      buyingNote={editIngNote}
+                      onChangeBuyingNote={setEditIngNote}
+                      buyingNotePlaceholder="Buying note"
+                      brand={editIngBrand}
+                      onChangeBrand={setEditIngBrand}
+                      brandPlaceholder="Brand"
+                      qty={editIngQty}
+                      onChangeQty={setEditIngQty}
+                      unit={editIngUnit}
+                      onChangeUnit={setEditIngUnit}
+                      askingPrice={editIngAskingPrice}
+                      onChangeAskingPrice={setEditIngAskingPrice}
+                      buyingPrice={editIngBuyingPrice}
+                      onChangeBuyingPrice={setEditIngBuyingPrice}
+                      additionalNote={editIngAdditionalNote}
+                      onChangeAdditionalNote={setEditIngAdditionalNote}
+                      badges={badges}
+                      badgeIds={editIngBadgeIds}
+                      onChangeBadgeIds={setEditIngBadgeIds}
+                      onCreateBadge={handleCreateBadge}
+                      onRequestDeleteBadge={(badge) => setDeleteTarget({ kind: 'badge', badge })}
+                      isGeneral={editIngGeneral}
+                      onChangeGeneral={setEditIngGeneral}
+                      taxonomies={taxonomies}
+                      taxonomyIds={editIngTaxIds}
+                      onChangeTaxonomyIds={setEditIngTaxIds}
+                      scopedFoodHint={Boolean(selectedItem.scopedFoodId)}
+                    />
                     <div className="flex gap-2">
                       <Button type="submit" disabled={submitting} className="flex-1 py-2.5 text-sm">
                         {submitting ? 'Saving...' : 'Save changes'}

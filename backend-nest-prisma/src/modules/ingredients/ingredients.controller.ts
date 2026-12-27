@@ -14,7 +14,7 @@ export class IngredientsController {
   @Get()
   findAll(
     @CurrentUser() user: AuthUser,
-    @Query() query: { q?: string; general?: string; taxonomyId?: string; foodId?: string; includeScoped?: string; listId?: string },
+    @Query() query: { q?: string; general?: string; taxonomyId?: string; foodId?: string; includeScoped?: string; listId?: string; badgeId?: string },
   ) {
     return this.ingredientsService.findAll(user.id, query);
   }

@@ -1,4 +1,13 @@
 export type TaxonomyType = 'SEGMENT' | 'CATEGORY' | 'MENU';
+export type BadgeTone = 'NEUTRAL' | 'EMERALD' | 'AMBER' | 'ROSE';
+
+export interface ItemBadge {
+  id: string;
+  name: string;
+  slug: string;
+  tone: BadgeTone;
+  sortOrder?: number;
+}
 
 export interface AuthUser {
   id: string;
@@ -60,11 +69,15 @@ export interface IngredientItem {
   id: string;
   listId?: string | null;
   scopedFoodId?: string | null;
+  badgeIds: string[];
+  badges: ItemBadge[];
   name: string;
   brand?: string | null;
   qualityNote?: string | null;
+  additionalNote?: string | null;
   defaultQty?: number | null;
   unit?: string | null;
+  askingPrice?: number | null;
   lastPrice?: number | null;
   minPrice?: number | null;
   maxPrice?: number | null;
@@ -80,8 +93,10 @@ export interface SharedIngredientItem {
   name: string;
   brand?: string | null;
   qualityNote?: string | null;
+  additionalNote?: string | null;
   defaultQty?: number | null;
   unit?: string | null;
+  askingPrice?: number | null;
   lastPrice?: number | null;
   minPrice?: number | null;
   maxPrice?: number | null;
@@ -131,8 +146,10 @@ export interface ExploreListItemRow {
   name: string;
   brand?: string | null;
   qualityNote?: string | null;
+  additionalNote?: string | null;
   defaultQty?: number | null;
   unit?: string | null;
+  askingPrice?: number | null;
   lastPrice?: number | null;
   minPrice?: number | null;
   maxPrice?: number | null;
@@ -194,8 +211,10 @@ export interface ImportLibraryItem {
   name: string;
   brand?: string | null;
   qualityNote?: string | null;
+  additionalNote?: string | null;
   defaultQty?: number | null;
   unit?: string | null;
+  askingPrice?: number | null;
   lastPrice?: number | null;
   priceUnit?: string | null;
   currency?: string;
