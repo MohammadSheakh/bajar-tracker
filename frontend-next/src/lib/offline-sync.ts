@@ -2,7 +2,7 @@
 
 import { ApiError, api, isOfflineOrServerDown } from '@/lib/api';
 import { CACHE_KEYS, DEFAULT_LIST_STALE_MS, clientCache } from '@/lib/client-cache';
-import type { BajarList, BajarTaxonomy, BadgeTone, FoodItem, IngredientItem, ItemBadge, TaxonomyType } from '@/lib/types';
+import type { BajarList, BajarTaxonomy, BadgeTone, FoodItem, IngredientItem, ItemBadge, ListFamilyShareScope, TaxonomyType } from '@/lib/types';
 
 export type LocalIdKind = 'list' | 'tax' | 'food' | 'ing' | 'badge';
 
@@ -28,6 +28,8 @@ export type SyncOpPayload =
         name: string;
         description?: string;
         isPublic?: boolean;
+        familyShareScope?: ListFamilyShareScope;
+        sharedMemberIds?: string[];
         importGroupIds?: string[];
         importFoodIds?: string[];
         importIngredientIds?: string[];
@@ -36,7 +38,13 @@ export type SyncOpPayload =
   | {
       kind: 'updateList';
       listId: string;
-      payload: { name?: string; description?: string; isPublic?: boolean };
+      payload: {
+        name?: string;
+        description?: string;
+        isPublic?: boolean;
+        familyShareScope?: ListFamilyShareScope;
+        sharedMemberIds?: string[];
+      };
     }
   | { kind: 'deleteList'; listId: string }
   | {
@@ -496,6 +504,12 @@ class OfflineSyncEngine {
               ...(op.payload.name !== undefined ? { name: op.payload.name } : {}),
               ...(op.payload.description !== undefined ? { description: op.payload.description } : {}),
               ...(op.payload.isPublic !== undefined ? { isPublic: op.payload.isPublic } : {}),
+              ...(op.payload.familyShareScope !== undefined
+                ? { familyShareScope: op.payload.familyShareScope }
+                : {}),
+              ...(op.payload.sharedMemberIds !== undefined
+                ? { sharedMemberIds: op.payload.sharedMemberIds }
+                : {}),
             },
           };
           this.saveOutbox(ops);

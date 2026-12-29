@@ -2,7 +2,9 @@ import { ConflictException, ForbiddenException, Injectable, NotFoundException } 
 import { randomBytes } from 'crypto';
 import { PrismaService } from '@app/database';
 import { RedisService } from '@app/redis';
+import { Prisma } from '@prisma/client';
 import { ListsService } from '../lists/lists.service';
+import { FamilyService } from '../family/family.service';
 import { CreateFoodDto } from './dto/create-food.dto';
 import { UpdateFoodDto } from './dto/update-food.dto';
 
@@ -34,6 +36,7 @@ export class FoodsService {
     private readonly prisma: PrismaService,
     private readonly redis: RedisService,
     private readonly listsService: ListsService,
+    private readonly familyService: FamilyService,
   ) {}
 
   private computeRatingSummary(ratings: Array<{ userId: string; rating: number }> = [], currentUserId?: string) {
@@ -74,14 +77,19 @@ export class FoodsService {
   }
 
   async findAll(userId: string, taxonomyId?: string, listId?: string) {
+    if (listId) {
+      await this.listsService.resolveListId(userId, listId);
+    }
     const epoch = await this.redis.getUserCatalogVersion(userId);
     const key = `cache:u:${userId}:v${epoch}:foods:${taxonomyId || 'all'}:${listId || 'all'}`;
     return this.redis.remember(key, 600, async () => {
+      const scopeWhere = listId
+        ? { listId }
+        : { OR: [{ userId, listId: null }, { list: await this.familyService.getListAccessWhere(userId) }] };
       const foods = await this.prisma.food.findMany({
         where: {
-          userId,
+          ...scopeWhere,
           ...(taxonomyId ? { taxonomyId } : {}),
-          ...(listId ? { listId } : {}),
         },
         include: INCLUDE_FOOD,
         orderBy: { name: 'asc' },
@@ -95,12 +103,18 @@ export class FoodsService {
     return Array.from(new Set(urls.map((u) => u.trim()).filter(Boolean)));
   }
 
-  private async syncFoodIngredients(tx: any, foodId: string, userId: string, ingredientIds?: string[]) {
+  private async syncFoodIngredients(
+    tx: any,
+    foodId: string,
+    ownerId: string,
+    listWhere: Prisma.BajarListWhereInput,
+    ingredientIds?: string[],
+  ) {
     if (ingredientIds === undefined) return;
     await tx.foodIngredient.deleteMany({ where: { foodId } });
     if (!ingredientIds.length) return;
     const owned = await tx.ingredient.findMany({
-      where: { id: { in: ingredientIds }, userId },
+      where: { id: { in: ingredientIds }, OR: [{ userId: ownerId, listId: null }, { list: listWhere }] },
       select: { id: true },
     });
     if (owned.length) {
@@ -190,11 +204,16 @@ export class FoodsService {
   }
 
   async create(userId: string, dto: CreateFoodDto) {
-    const listId = await this.listsService.resolveListId(userId, dto.listId);
+    const [{ listId, ownerId }, listWhere] = await Promise.all([
+      this.listsService.resolveListAccess(userId, dto.listId),
+      this.familyService.getListAccessWhere(userId),
+    ]);
     const created = await this.prisma.$transaction(async (tx) => {
       let resolvedCategory = dto.exploreCategory?.trim() || null;
       if (dto.taxonomyId) {
-        const taxonomy = await tx.bajarTaxonomy.findFirst({ where: { id: dto.taxonomyId, userId } });
+        const taxonomy = await tx.bajarTaxonomy.findFirst({
+          where: { id: dto.taxonomyId, OR: [{ userId: ownerId, listId: null }, { list: listWhere }] },
+        });
         if (!taxonomy) throw new NotFoundException('Group not found');
         if (!resolvedCategory && dto.isPublic) {
           resolvedCategory = taxonomy.name;
@@ -202,7 +221,7 @@ export class FoodsService {
       }
       const food = await tx.food.create({
         data: {
-          userId,
+          userId: ownerId,
           listId,
           name: dto.name.trim(),
           notes: dto.notes?.trim() || undefined,
@@ -212,10 +231,10 @@ export class FoodsService {
           exploreCategory: resolvedCategory,
         },
       });
-      await this.syncFoodIngredients(tx, food.id, userId, dto.ingredientIds);
+      await this.syncFoodIngredients(tx, food.id, ownerId, listWhere, dto.ingredientIds);
       return tx.food.findUnique({ where: { id: food.id }, include: INCLUDE_FOOD });
     });
-    await this.redis.invalidateUserCatalog(userId);
+    await this.familyService.invalidateFamilyCatalogs(userId, ownerId);
     if (dto.isPublic) {
       await this.redis.invalidateExploreFoods();
     }
@@ -223,13 +242,18 @@ export class FoodsService {
   }
 
   async update(userId: string, id: string, dto: UpdateFoodDto) {
-    const existing = await this.prisma.food.findFirst({ where: { id, userId } });
+    const listWhere = await this.familyService.getListAccessWhere(userId);
+    const existing = await this.prisma.food.findFirst({
+      where: { id, OR: [{ userId, listId: null }, { list: listWhere }] },
+    });
     if (!existing) throw new NotFoundException('Food not found');
 
     const updated = await this.prisma.$transaction(async (tx) => {
       let taxonomyName: string | null = null;
       if (dto.taxonomyId) {
-        const taxonomy = await tx.bajarTaxonomy.findFirst({ where: { id: dto.taxonomyId, userId } });
+        const taxonomy = await tx.bajarTaxonomy.findFirst({
+          where: { id: dto.taxonomyId, OR: [{ userId: existing.userId, listId: null }, { list: listWhere }] },
+        });
         if (!taxonomy) throw new NotFoundException('Group not found');
         taxonomyName = taxonomy.name;
       }
@@ -252,10 +276,10 @@ export class FoodsService {
           exploreCategory: exploreCategoryUpdate,
         },
       });
-      await this.syncFoodIngredients(tx, id, userId, dto.ingredientIds);
+      await this.syncFoodIngredients(tx, id, existing.userId ?? userId, listWhere, dto.ingredientIds);
       return tx.food.findUnique({ where: { id }, include: INCLUDE_FOOD });
     });
-    await this.redis.invalidateUserCatalog(userId);
+    await this.familyService.invalidateFamilyCatalogs(userId, existing.userId);
     if (existing.isPublic || dto.isPublic !== undefined) {
       await this.redis.invalidateExploreFoods();
     }
@@ -263,7 +287,10 @@ export class FoodsService {
   }
 
   async share(userId: string, id: string) {
-    const existing = await this.prisma.food.findFirst({ where: { id, userId } });
+    const listWhere = await this.familyService.getListAccessWhere(userId);
+    const existing = await this.prisma.food.findFirst({
+      where: { id, OR: [{ userId, listId: null }, { list: listWhere }] },
+    });
     if (!existing) throw new NotFoundException('Food not found');
     const shareToken = existing.shareToken || randomBytes(12).toString('base64url');
     const updated = await this.prisma.food.update({
@@ -271,19 +298,22 @@ export class FoodsService {
       data: { isShared: true, shareToken },
       include: INCLUDE_FOOD,
     });
-    await this.redis.invalidateUserCatalog(userId);
+    await this.familyService.invalidateFamilyCatalogs(userId, existing.userId);
     return this.formatFood(updated, userId);
   }
 
   async unshare(userId: string, id: string) {
-    const existing = await this.prisma.food.findFirst({ where: { id, userId } });
+    const listWhere = await this.familyService.getListAccessWhere(userId);
+    const existing = await this.prisma.food.findFirst({
+      where: { id, OR: [{ userId, listId: null }, { list: listWhere }] },
+    });
     if (!existing) throw new NotFoundException('Food not found');
     const updated = await this.prisma.food.update({
       where: { id },
       data: { isShared: false },
       include: INCLUDE_FOOD,
     });
-    await this.redis.invalidateUserCatalog(userId);
+    await this.familyService.invalidateFamilyCatalogs(userId, existing.userId);
     return this.formatFood(updated, userId);
   }
 
@@ -517,11 +547,14 @@ export class FoodsService {
   }
 
   async remove(userId: string, id: string) {
-    const existing = await this.prisma.food.findFirst({ where: { id, userId } });
+    const listWhere = await this.familyService.getListAccessWhere(userId);
+    const existing = await this.prisma.food.findFirst({
+      where: { id, OR: [{ userId, listId: null }, { list: listWhere }] },
+    });
     if (!existing) throw new NotFoundException('Food not found');
     await this.prisma.food.delete({ where: { id } });
     await Promise.all([
-      this.redis.invalidateUserCatalog(userId),
+      this.familyService.invalidateFamilyCatalogs(userId, existing.userId),
       this.redis.invalidateExploreLists(),
       ...(existing.isPublic ? [this.redis.invalidateExploreFoods()] : []),
     ]);

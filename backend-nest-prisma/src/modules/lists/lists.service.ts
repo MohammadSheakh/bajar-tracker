@@ -4,13 +4,15 @@ import { RedisService } from '@app/redis';
 import { CreateListDto } from './dto/create-list.dto';
 import { UpdateListDto } from './dto/update-list.dto';
 import { ImportToListDto } from './dto/import-to-list.dto';
-import { Prisma } from '@prisma/client';
+import { FamilyService } from '../family/family.service';
+import { ListFamilyShareScope, Prisma } from '@prisma/client';
 
 @Injectable()
 export class ListsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly redis: RedisService,
+    private readonly familyService: FamilyService,
   ) {}
 
   /** Ensure every user always has an initial General List. */
@@ -26,31 +28,94 @@ export class ListsService {
         name: 'General List',
         isDefault: true,
         isPublic: false,
+        familyShareScope: ListFamilyShareScope.NONE,
       },
     });
   }
 
-  /** Verify ownership of an explicit listId or fall back to the user's default list. */
-  async resolveListId(userId: string, listId?: string): Promise<string> {
+  /** Verify ownership or accepted family access for an explicit listId, or fall back to user's default list. */
+  async resolveListAccess(userId: string, listId?: string): Promise<{ listId: string; ownerId: string }> {
     if (listId) {
+      const accessWhere = await this.familyService.getListAccessWhere(userId);
       const found = await this.prisma.bajarList.findFirst({
-        where: { id: listId, userId },
-        select: { id: true },
+        where: { id: listId, AND: [accessWhere] },
+        select: { id: true, userId: true },
       });
       if (!found) throw new NotFoundException('List not found');
-      return found.id;
+      return { listId: found.id, ownerId: found.userId };
     }
     const def = await this.ensureDefaultList(userId);
-    return def.id;
+    return { listId: def.id, ownerId: def.userId };
+  }
+
+  private formatListResponse(
+    list: {
+      id: string;
+      name: string;
+      description: string | null;
+      isDefault: boolean;
+      isPublic: boolean;
+      familyShareScope: ListFamilyShareScope;
+      createdAt: Date;
+      updatedAt: Date;
+      user?: { id?: string; name: string | null; email: string | null } | null;
+      familyShares?: Array<{ userId: string }>;
+      _count: { foods: number; taxonomies: number };
+      ingredients: Array<{ id: string }>;
+      userId: string;
+    },
+    viewerUserId: string,
+  ) {
+    const { ingredients, _count, user, familyShares, ...rest } = list;
+    const isOwner = rest.userId === viewerUserId;
+    return {
+      ...rest,
+      isOwner,
+      ownerName: user?.name || null,
+      ownerEmail: user?.email || null,
+      sharedMemberIds: isOwner ? (familyShares || []).map((s) => s.userId) : [],
+      itemCount: ingredients.length,
+      foodCount: _count.foods,
+      groupCount: _count.taxonomies,
+    };
+  }
+
+  private async syncListFamilySharesTx(
+    tx: Prisma.TransactionClient,
+    ownerId: string,
+    listId: string,
+    scope: ListFamilyShareScope,
+    requestedMemberIds?: string[],
+  ) {
+    await tx.listFamilyShare.deleteMany({ where: { listId } });
+    if (scope !== ListFamilyShareScope.SELECTED || !requestedMemberIds?.length) return;
+
+    const partnerIds = new Set(await this.familyService.getAcceptedPartnerIds(ownerId));
+    const validIds = Array.from(new Set(requestedMemberIds)).filter((id) => partnerIds.has(id));
+    if (validIds.length) {
+      await tx.listFamilyShare.createMany({
+        data: validIds.map((uid) => ({ listId, userId: uid })),
+        skipDuplicates: true,
+      });
+    }
+  }
+
+  /** Verify ownership or family access of an explicit listId or fall back to the user's default list. */
+  async resolveListId(userId: string, listId?: string): Promise<string> {
+    const { listId: resolvedId } = await this.resolveListAccess(userId, listId);
+    return resolvedId;
   }
 
   async findMine(userId: string) {
     const epoch = await this.redis.getUserCatalogVersion(userId);
     return this.redis.remember(`cache:u:${userId}:v${epoch}:lists`, 600, async () => {
       await this.ensureDefaultList(userId);
+      const accessWhere = await this.familyService.getListAccessWhere(userId);
       const lists = await this.prisma.bajarList.findMany({
-        where: { userId },
+        where: accessWhere,
         include: {
+          user: { select: { id: true, name: true, email: true } },
+          familyShares: { select: { userId: true } },
           _count: {
             select: {
               foods: true,
@@ -65,12 +130,13 @@ export class ListsService {
         orderBy: [{ isDefault: 'desc' }, { createdAt: 'asc' }],
       });
 
-      return lists.map(({ ingredients, _count, ...rest }) => ({
-        ...rest,
-        itemCount: ingredients.length,
-        foodCount: _count.foods,
-        groupCount: _count.taxonomies,
-      }));
+      return lists
+        .map((l) => this.formatListResponse(l, userId))
+        .sort((a, b) => {
+          if (a.isOwner !== b.isOwner) return a.isOwner ? -1 : 1;
+          if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
+          return 0;
+        });
     });
   }
 
@@ -81,6 +147,7 @@ export class ListsService {
     );
 
     const result = await this.prisma.$transaction(async (tx) => {
+      const scope = dto.familyShareScope ?? ListFamilyShareScope.NONE;
       const list = await tx.bajarList.create({
         data: {
           userId,
@@ -88,11 +155,17 @@ export class ListsService {
           description: dto.description?.trim() || undefined,
           isDefault: false,
           isPublic: dto.isPublic ?? false,
+          familyShareScope: scope,
         },
       });
 
+      if (scope === ListFamilyShareScope.SELECTED && dto.sharedMemberIds?.length) {
+        await this.syncListFamilySharesTx(tx, userId, list.id, scope, dto.sharedMemberIds);
+      }
+
+      const accessWhere = await this.familyService.getListAccessWhere(userId);
       const imported = hasImports
-        ? await this.importIntoListTx(tx, userId, list.id, {
+        ? await this.importIntoListTx(tx, userId, accessWhere, list.id, {
             groupIds: dto.importGroupIds,
             foodIds: dto.importFoodIds,
             ingredientIds: dto.importIngredientIds,
@@ -102,37 +175,37 @@ export class ListsService {
       const hydrated = await tx.bajarList.findUniqueOrThrow({
         where: { id: list.id },
         include: {
+          user: { select: { name: true, email: true } },
+          familyShares: { select: { userId: true } },
           _count: { select: { foods: true, taxonomies: true } },
           ingredients: { where: { scopedFoodId: null }, select: { id: true } },
         },
       });
 
-      const { ingredients, _count, ...rest } = hydrated;
       return {
-        ...rest,
-        itemCount: ingredients.length,
-        foodCount: _count.foods,
-        groupCount: _count.taxonomies,
+        ...this.formatListResponse(hydrated, userId),
         imported,
       };
     });
 
-    await this.redis.invalidateUserCatalog(userId);
+    await this.familyService.invalidateFamilyCatalogs(userId);
     if (dto.isPublic) {
       await this.redis.invalidateExploreLists();
     }
     return result;
   }
 
-  /** Return all source lists with their groups, foods, and standalone items for cross-list import. */
+  /** Return all accessible lists (own + family) with groups, foods, and standalone items for cross-list import. */
   async getImportLibrary(userId: string, excludeListId?: string) {
     const epoch = await this.redis.getUserCatalogVersion(userId);
     const allLists = await this.redis.remember(`cache:u:${userId}:v${epoch}:library`, 600, async () => {
       await this.ensureDefaultList(userId);
+      const accessWhere = await this.familyService.getListAccessWhere(userId);
       const lists = await this.prisma.bajarList.findMany({
-        where: { userId },
+        where: accessWhere,
         orderBy: [{ isDefault: 'desc' }, { createdAt: 'asc' }],
         include: {
+          user: { select: { name: true } },
           taxonomies: {
             orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
             include: { _count: { select: { ingredients: true } } },
@@ -157,7 +230,7 @@ export class ListsService {
 
       return lists.map((l) => ({
         id: l.id,
-        name: l.name,
+        name: l.userId === userId || !l.user?.name ? l.name : `${l.name} (${l.user.name})`,
         isDefault: l.isDefault,
         groups: l.taxonomies.map((t) => ({
           id: t.id,
@@ -197,40 +270,38 @@ export class ListsService {
     };
   }
 
-  /** Import selected groups, foods, and standalone items into an existing list owned by the user. */
+  /** Import selected groups, foods, and standalone items into an accessible (own or family) list. */
   async importIntoList(userId: string, targetListId: string, dto: ImportToListDto) {
+    const accessWhere = await this.familyService.getListAccessWhere(userId);
     const response = await this.prisma.$transaction(async (tx) => {
       const targetList = await tx.bajarList.findFirst({
-        where: { id: targetListId, userId },
-        select: { id: true, isPublic: true },
+        where: { id: targetListId, AND: [accessWhere] },
+        select: { id: true, userId: true, isPublic: true },
       });
       if (!targetList) throw new NotFoundException('List not found');
 
-      const imported = await this.importIntoListTx(tx, userId, targetListId, dto);
+      const imported = await this.importIntoListTx(tx, targetList.userId, accessWhere, targetListId, dto);
 
       const updated = await tx.bajarList.findUniqueOrThrow({
         where: { id: targetListId },
         include: {
+          user: { select: { name: true, email: true } },
+          familyShares: { select: { userId: true } },
           _count: { select: { foods: true, taxonomies: true } },
           ingredients: { where: { scopedFoodId: null }, select: { id: true } },
         },
       });
-      const { ingredients, _count, ...rest } = updated;
       return {
+        ownerId: targetList.userId,
         isPublic: targetList.isPublic,
         payload: {
-          list: {
-            ...rest,
-            itemCount: ingredients.length,
-            foodCount: _count.foods,
-            groupCount: _count.taxonomies,
-          },
+          list: this.formatListResponse(updated, userId),
           imported,
         },
       };
     });
 
-    await this.redis.invalidateUserCatalog(userId);
+    await this.familyService.invalidateFamilyCatalogs(userId, response.ownerId);
     if (response.isPublic) {
       await this.redis.invalidateExploreLists();
     }
@@ -319,6 +390,7 @@ export class ListsService {
   private async importIntoListTx(
     tx: Prisma.TransactionClient,
     userId: string,
+    accessWhere: Prisma.BajarListWhereInput,
     targetListId: string,
     dto: ImportToListDto,
   ): Promise<{ groups: number; foods: number; items: number }> {
@@ -335,7 +407,7 @@ export class ListsService {
 
     if (groupIds.length > 0) {
       const sourceGroups = await tx.bajarTaxonomy.findMany({
-        where: { id: { in: groupIds }, userId, listId: { not: targetListId } },
+        where: { id: { in: groupIds }, list: accessWhere, listId: { not: targetListId } },
         include: {
           ingredients: {
             include: { ingredient: { include: { badges: { select: { badgeId: true } } } } },
@@ -385,7 +457,7 @@ export class ListsService {
       const sourceItems = await tx.ingredient.findMany({
         where: {
           id: { in: ingredientIds },
-          userId,
+          list: accessWhere,
           scopedFoodId: null,
           listId: { not: targetListId },
         },
@@ -430,7 +502,7 @@ export class ListsService {
 
     if (foodIds.length > 0) {
       const sourceFoods = await tx.food.findMany({
-        where: { id: { in: foodIds }, userId, listId: { not: targetListId } },
+        where: { id: { in: foodIds }, list: accessWhere, listId: { not: targetListId } },
         include: {
           taxonomy: true,
           ingredients: {
@@ -562,31 +634,56 @@ export class ListsService {
   }
 
   async update(userId: string, id: string, dto: UpdateListDto) {
-    const existing = await this.prisma.bajarList.findFirst({ where: { id, userId } });
-    if (!existing) throw new NotFoundException('List not found');
-    const updated = await this.prisma.bajarList.update({
-      where: { id },
-      data: {
-        name: dto.name?.trim(),
-        description: dto.description !== undefined ? dto.description.trim() || null : undefined,
-        isPublic: dto.isPublic,
-      },
-      include: {
-        _count: { select: { foods: true, taxonomies: true } },
-        ingredients: { where: { scopedFoodId: null }, select: { id: true } },
-      },
+    const accessWhere = await this.familyService.getListAccessWhere(userId);
+    const existing = await this.prisma.bajarList.findFirst({
+      where: { id, AND: [accessWhere] },
     });
-    const { ingredients, _count, ...rest } = updated;
-    await this.redis.invalidateUserCatalog(userId);
+    if (!existing) throw new NotFoundException('List not found');
+
+    const isOwner = existing.userId === userId;
+    if (
+      !isOwner &&
+      ((dto.isPublic !== undefined && dto.isPublic !== existing.isPublic) ||
+        dto.familyShareScope !== undefined ||
+        dto.sharedMemberIds !== undefined)
+    ) {
+      throw new ForbiddenException('Only the list owner can change sharing settings');
+    }
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const nextScope = dto.familyShareScope ?? existing.familyShareScope;
+      await tx.bajarList.update({
+        where: { id },
+        data: {
+          name: dto.name?.trim(),
+          description: dto.description !== undefined ? dto.description.trim() || null : undefined,
+          isPublic: isOwner ? dto.isPublic : undefined,
+          familyShareScope: isOwner ? dto.familyShareScope : undefined,
+        },
+      });
+
+      if (isOwner && (dto.familyShareScope !== undefined || dto.sharedMemberIds !== undefined)) {
+        if (nextScope !== ListFamilyShareScope.SELECTED || dto.sharedMemberIds !== undefined) {
+          await this.syncListFamilySharesTx(tx, existing.userId, id, nextScope, dto.sharedMemberIds);
+        }
+      }
+
+      return tx.bajarList.findUniqueOrThrow({
+        where: { id },
+        include: {
+          user: { select: { name: true, email: true } },
+          familyShares: { select: { userId: true } },
+          _count: { select: { foods: true, taxonomies: true } },
+          ingredients: { where: { scopedFoodId: null }, select: { id: true } },
+        },
+      });
+    });
+
+    await this.familyService.invalidateFamilyCatalogs(userId, existing.userId);
     if (existing.isPublic || dto.isPublic !== undefined) {
       await this.redis.invalidateExploreLists();
     }
-    return {
-      ...rest,
-      itemCount: ingredients.length,
-      foodCount: _count.foods,
-      groupCount: _count.taxonomies,
-    };
+    return this.formatListResponse(updated, userId);
   }
 
   async remove(userId: string, id: string) {
@@ -597,7 +694,7 @@ export class ListsService {
     }
     await this.prisma.bajarList.delete({ where: { id } });
     await Promise.all([
-      this.redis.invalidateUserCatalog(userId),
+      this.familyService.invalidateFamilyCatalogs(userId),
       this.redis.invalidateExploreFoods(),
       ...(existing.isPublic ? [this.redis.invalidateExploreLists()] : []),
     ]);

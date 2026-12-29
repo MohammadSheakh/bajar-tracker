@@ -8,11 +8,37 @@ model User {
   createdAt    DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  lists       BajarList[]
-  badges      ItemBadge[]
-  taxonomies  BajarTaxonomy[]
-  foods       Food[]
-  ingredients Ingredient[]
-  foodRatings FoodRating[]
+  lists                  BajarList[]
+  badges                 ItemBadge[]
+  taxonomies             BajarTaxonomy[]
+  foods                  Food[]
+  ingredients            Ingredient[]
+  foodRatings            FoodRating[]
+  familyRequestsSent     FamilyConnection[] @relation("FamilyRequestsSent")
+  familyRequestsReceived FamilyConnection[] @relation("FamilyRequestsReceived")
+  sharedListsReceived    ListFamilyShare[]
+}
+
+enum FamilyInviteStatus {
+  PENDING
+  ACCEPTED
+  DECLINED
+}
+
+model FamilyConnection {
+  id          String             @id @default(cuid())
+  requesterId String
+  addresseeId String
+  status      FamilyInviteStatus @default(PENDING)
+  respondedAt DateTime?
+  createdAt   DateTime           @default(now())
+  updatedAt   DateTime           @updatedAt
+
+  requester User @relation("FamilyRequestsSent", fields: [requesterId], references: [id], onDelete: Cascade)
+  addressee User @relation("FamilyRequestsReceived", fields: [addresseeId], references: [id], onDelete: Cascade)
+
+  @@unique([requesterId, addresseeId])
+  @@index([addresseeId, status])
+  @@index([requesterId, status])
 }
 

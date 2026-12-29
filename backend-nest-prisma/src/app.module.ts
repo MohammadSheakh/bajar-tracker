@@ -9,6 +9,7 @@ import { TaxonomyModule } from './modules/taxonomy/taxonomy.module';
 import { FoodsModule } from './modules/foods/foods.module';
 import { IngredientsModule } from './modules/ingredients/ingredients.module';
 import { BadgesModule } from './modules/badges/badges.module';
+import { FamilyModule } from './modules/family/family.module';
 
 @Module({
   imports: [
@@ -16,6 +17,7 @@ import { BadgesModule } from './modules/badges/badges.module';
     PrismaModule,
     RedisModule,
     AuthModule,
+    FamilyModule,
     ListsModule,
     HealthModule,
     TaxonomyModule,

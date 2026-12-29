@@ -6,12 +6,15 @@ import type {
   BadgeTone,
   ExploreListsResponse,
   ExploreResponse,
+  FamilyOverview,
   FoodItem,
   ImportLibraryResponse,
   ImportSummaryCounts,
   ImportToListResponse,
   IngredientItem,
+  InviteFamilyResponse,
   ItemBadge,
+  ListFamilyShareScope,
   SharedFoodResponse,
   SharedIngredientItem,
   TaxonomyType,
@@ -200,6 +203,29 @@ export const api = {
     request<ItemBadge>('/badges', { method: 'POST', body: JSON.stringify(body) }),
   deleteBadge: (id: string) => request<{ id: string; deleted: boolean }>(`/badges/${id}`, { method: 'DELETE' }),
 
+  getFamily: () => request<FamilyOverview>('/family'),
+  inviteFamily: (emails: string[]) =>
+    request<InviteFamilyResponse>('/family/invitations', {
+      method: 'POST',
+      body: JSON.stringify({ emails }),
+    }),
+  acceptFamilyInvitation: (id: string) =>
+    request<{ accepted: boolean; overview: FamilyOverview }>(`/family/invitations/${id}/accept`, {
+      method: 'POST',
+    }),
+  declineFamilyInvitation: (id: string) =>
+    request<{ declined: boolean; overview: FamilyOverview }>(`/family/invitations/${id}/decline`, {
+      method: 'POST',
+    }),
+  cancelFamilyInvitation: (id: string) =>
+    request<{ cancelled: boolean; overview: FamilyOverview }>(`/family/invitations/${id}`, {
+      method: 'DELETE',
+    }),
+  removeFamilyMember: (id: string) =>
+    request<{ removed: boolean; overview: FamilyOverview }>(`/family/members/${id}`, {
+      method: 'DELETE',
+    }),
+
   getLists: () => request<BajarList[]>('/lists'),
   getImportLibrary: (excludeListId?: string) =>
     request<ImportLibraryResponse>(
@@ -209,6 +235,8 @@ export const api = {
     name: string;
     description?: string;
     isPublic?: boolean;
+    familyShareScope?: ListFamilyShareScope;
+    sharedMemberIds?: string[];
     importGroupIds?: string[];
     importFoodIds?: string[];
     importIngredientIds?: string[];
@@ -217,7 +245,16 @@ export const api = {
     id: string,
     body: { groupIds?: string[]; foodIds?: string[]; ingredientIds?: string[] },
   ) => request<ImportToListResponse>(`/lists/${id}/import`, { method: 'POST', body: JSON.stringify(body) }),
-  updateList: (id: string, body: { name?: string; description?: string; isPublic?: boolean }) =>
+  updateList: (
+    id: string,
+    body: {
+      name?: string;
+      description?: string;
+      isPublic?: boolean;
+      familyShareScope?: ListFamilyShareScope;
+      sharedMemberIds?: string[];
+    },
+  ) =>
     request<BajarList>(`/lists/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteList: (id: string) => request<{ deleted: boolean }>(`/lists/${id}`, { method: 'DELETE' }),
   getExploreLists: async (options?: { q?: string; page?: number; limit?: number }): Promise<ExploreListsResponse> => {

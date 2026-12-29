@@ -1,8 +1,9 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, Check, Copy, Download, Globe, LogOut, Pencil, Plus, RefreshCw, Search, Share2, Trash2, WifiOff, X } from 'lucide-react';
+import { ArrowLeft, Check, Copy, Download, Globe, LogOut, Pencil, Plus, RefreshCw, Search, Share2, Trash2, Users, WifiOff, X } from 'lucide-react';
 import { ConfirmDeleteDialog } from '@/components/confirm-delete-dialog';
+import { FamilySettingsSection } from '@/components/family-settings-section';
 import { GoogleSignInButton } from '@/components/google-sign-in-button';
 import { ExploreView } from '@/components/explore-view';
 import { InfiniteScrollDock } from '@/components/infinite-scroll-dock';
@@ -36,7 +37,8 @@ import {
 import { formatPrice } from '@/lib/format';
 import { type SyncSnapshot, isLocalId, makeLocalId, offlineSync } from '@/lib/offline-sync';
 import { ListImportPicker } from '@/components/list-import-picker';
-import type { AuthUser, BajarList, BajarTaxonomy, BadgeTone, FoodItem, ImportLibraryList, IngredientItem, ItemBadge, PriceLog, TaxonomyType } from '@/lib/types';
+import { ListSharingFields } from '@/components/list-sharing-fields';
+import type { AuthUser, BajarList, BajarTaxonomy, BadgeTone, FamilyMember, FamilyOverview, FoodItem, ImportLibraryList, IngredientItem, ItemBadge, ListFamilyShareScope, PriceLog, TaxonomyType } from '@/lib/types';
 
 type DrawerMode =
   | null
@@ -57,7 +59,8 @@ type DeleteTarget =
   | { kind: 'food'; food: FoodItem }
   | { kind: 'item'; item: IngredientItem }
   | { kind: 'priceLog'; item: IngredientItem; log: PriceLog }
-  | { kind: 'badge'; badge: ItemBadge };
+  | { kind: 'badge'; badge: ItemBadge }
+  | { kind: 'familyMember'; member: FamilyMember };
 
 interface ListCacheBundle {
   taxonomies: BajarTaxonomy[];
@@ -66,6 +69,7 @@ interface ListCacheBundle {
 }
 
 const MY_PAGE_SIZE = 10;
+const EMPTY_FAMILY: FamilyOverview = { members: [], incoming: [], outgoing: [] };
 
 export default function BajarApp() {
   const [user, setUser] = useState<AuthUser | null>(null);
@@ -79,6 +83,7 @@ export default function BajarApp() {
   const [foods, setFoods] = useState<FoodItem[]>([]);
   const [items, setItems] = useState<IngredientItem[]>([]);
   const [badges, setBadges] = useState<ItemBadge[]>([]);
+  const [family, setFamily] = useState<FamilyOverview>(EMPTY_FAMILY);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -108,6 +113,8 @@ export default function BajarApp() {
   const [listName, setListName] = useState('');
   const [listDescription, setListDescription] = useState('');
   const [listIsPublic, setListIsPublic] = useState(false);
+  const [listFamilyScope, setListFamilyScope] = useState<ListFamilyShareScope>('NONE');
+  const [listSharedMemberIds, setListSharedMemberIds] = useState<string[]>([]);
 
   // Create ingredient form state
   const [ingName, setIngName] = useState('');
@@ -288,6 +295,7 @@ export default function BajarApp() {
       setFoods([]);
       setItems([]);
       setBadges([]);
+      setFamily(EMPTY_FAMILY);
       setBadgeFilter('ALL');
       setDrawerMode(null);
       return true;
@@ -303,6 +311,22 @@ export default function BajarApp() {
     return listData.find((l) => l.isDefault)?.id || listData[0]?.id || '';
   };
 
+  const refreshFamily = useCallback(async (force = false) => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    const cached = force ? null : clientCache.get<FamilyOverview>(CACHE_KEYS.family);
+    if (cached && !cached.isStale) {
+      setFamily(cached.data);
+      return;
+    }
+    try {
+      const data = await api.getFamily();
+      setFamily(data);
+      clientCache.set(CACHE_KEYS.family, data, DEFAULT_LIST_STALE_MS);
+    } catch {
+      // Non-blocking: UI falls back gracefully to cached family state
+    }
+  }, []);
+
   const loadAll = useCallback(
     async (preferredListId?: string, options?: { force?: boolean; fromSync?: boolean }) => {
       const force = Boolean(options?.force);
@@ -312,6 +336,7 @@ export default function BajarApp() {
 
       const cachedLists = force && !hasPending ? null : clientCache.get<BajarList[]>(CACHE_KEYS.lists);
       const cachedBadges = force && !hasPending ? null : clientCache.get<ItemBadge[]>(CACHE_KEYS.badges);
+      const cachedFamily = force && !hasPending ? null : clientCache.get<FamilyOverview>(CACHE_KEYS.family);
       const cachedPrefId = preferredListId || activeListIdRef.current || clientCache.get<string>(CACHE_KEYS.activeListId)?.data || '';
       const warmListId = cachedLists?.data?.length
         ? resolveTargetListId(cachedLists.data, cachedPrefId)
@@ -327,6 +352,9 @@ export default function BajarApp() {
       if (cachedBadges?.data) {
         setBadgesState(cachedBadges.data, false);
       }
+      if (cachedFamily?.data) {
+        setFamily(cachedFamily.data);
+      }
 
       if (cachedBundle && warmListId) {
         activeListIdRef.current = warmListId;
@@ -338,7 +366,9 @@ export default function BajarApp() {
           ((!cachedLists || !cachedLists.isStale) &&
             !cachedBundle.isStale &&
             cachedBadges &&
-            !cachedBadges.isStale)
+            !cachedBadges.isStale &&
+            cachedFamily &&
+            !cachedFamily.isStale)
         ) {
           return;
         }
@@ -359,6 +389,8 @@ export default function BajarApp() {
         setLoading(false);
         return;
       }
+
+      void refreshFamily(force);
 
       try {
         const listData =
@@ -477,8 +509,11 @@ export default function BajarApp() {
       setIsOffline(true);
     };
     const onResume = () => {
-      if (document.visibilityState === 'visible' && offlineSync.getOutbox().length > 0) {
+      if (document.visibilityState !== 'visible') return;
+      if (offlineSync.getOutbox().length > 0) {
         void syncNow();
+      } else if (navigator.onLine !== false) {
+        void loadAll(activeListIdRef.current);
       }
     };
 
@@ -591,6 +626,7 @@ export default function BajarApp() {
     setFoods([]);
     setItems([]);
     setBadges([]);
+    setFamily(EMPTY_FAMILY);
     setBadgeFilter('ALL');
     setDrawerMode(null);
     setSelectedItem(null);
@@ -773,12 +809,15 @@ export default function BajarApp() {
     setListName('');
     setListDescription('');
     setListIsPublic(false);
+    setListFamilyScope('NONE');
+    setListSharedMemberIds([]);
     setSelectedList(null);
     setImportGroupIds([]);
     setImportFoodIds([]);
     setImportIngredientIds([]);
     setDrawerMode('list');
     void loadImportLibrary();
+    void refreshFamily();
   };
 
   const openImportToActiveList = () => {
@@ -906,7 +945,10 @@ export default function BajarApp() {
     setListName('');
     setListDescription('');
     setListIsPublic(false);
+    setListFamilyScope('NONE');
+    setListSharedMemberIds([]);
     setDrawerMode('list');
+    void refreshFamily();
   };
 
   const openEditList = (list: BajarList) => {
@@ -914,7 +956,10 @@ export default function BajarApp() {
     setListName(list.name);
     setListDescription(list.description || '');
     setListIsPublic(Boolean(list.isPublic));
+    setListFamilyScope(list.familyShareScope || 'NONE');
+    setListSharedMemberIds(Array.isArray(list.sharedMemberIds) ? list.sharedMemberIds : []);
     setDrawerMode('editList');
+    void refreshFamily();
   };
 
   const handleSelectList = async (listId: string) => {
@@ -1015,10 +1060,15 @@ export default function BajarApp() {
   const handleCreateList = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!listName.trim()) return;
+    const effectiveScope: ListFamilyShareScope =
+      listFamilyScope === 'SELECTED' && listSharedMemberIds.length === 0 ? 'NONE' : listFamilyScope;
+    const sharedIdsPayload = effectiveScope === 'SELECTED' ? listSharedMemberIds : [];
     const payload = {
       name: listName.trim(),
       description: listDescription.trim() || undefined,
       isPublic: listIsPublic,
+      familyShareScope: effectiveScope,
+      sharedMemberIds: sharedIdsPayload,
       importGroupIds: importGroupIds.length > 0 ? importGroupIds : undefined,
       importFoodIds: importFoodIds.length > 0 ? importFoodIds : undefined,
       importIngredientIds: importIngredientIds.length > 0 ? importIngredientIds : undefined,
@@ -1039,6 +1089,9 @@ export default function BajarApp() {
         description: payload.description || null,
         isDefault: false,
         isPublic: Boolean(payload.isPublic),
+        isOwner: true,
+        familyShareScope: effectiveScope,
+        sharedMemberIds: sharedIdsPayload,
         itemCount: localBundle.items.length,
         foodCount: localBundle.foods.length,
         groupCount: localBundle.taxonomies.length,
@@ -1151,17 +1204,38 @@ export default function BajarApp() {
   const handleUpdateList = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedList || !listName.trim()) return;
+    const isOwner = selectedList.isOwner !== false;
+    const effectiveScope: ListFamilyShareScope =
+      listFamilyScope === 'SELECTED' && listSharedMemberIds.length === 0 ? 'NONE' : listFamilyScope;
+    const sharedIdsPayload = effectiveScope === 'SELECTED' ? listSharedMemberIds : [];
     const payload = {
       name: listName.trim(),
       description: listDescription.trim(),
-      isPublic: listIsPublic,
+      ...(isOwner
+        ? {
+            isPublic: listIsPublic,
+            familyShareScope: effectiveScope,
+            sharedMemberIds: sharedIdsPayload,
+          }
+        : {}),
     };
 
     const runOffline = () => {
       setLists((prev) => {
         const next = prev.map((l) =>
           l.id === selectedList.id
-            ? { ...l, name: payload.name, description: payload.description || null, isPublic: payload.isPublic }
+            ? {
+                ...l,
+                name: payload.name,
+                description: payload.description || null,
+                ...(isOwner
+                  ? {
+                      isPublic: listIsPublic,
+                      familyShareScope: effectiveScope,
+                      sharedMemberIds: sharedIdsPayload,
+                    }
+                  : {}),
+              }
             : l,
         );
         clientCache.set(CACHE_KEYS.lists, next, DEFAULT_LIST_STALE_MS);
@@ -1991,6 +2065,32 @@ export default function BajarApp() {
     }
   };
 
+  const handleMembershipRefresh = useCallback(async () => {
+    clientCache.markStalePrefix(CACHE_KEYS.lists);
+    clientCache.markStalePrefix('library:');
+    await loadAll(activeListIdRef.current, { force: true });
+  }, [loadAll]);
+
+  const handleRemoveFamilyMember = async (connectionId: string) => {
+    setSubmitting(true);
+    setError(null);
+    try {
+      const res = await api.removeFamilyMember(connectionId);
+      setFamily(res.overview);
+      clientCache.set(CACHE_KEYS.family, res.overview, DEFAULT_LIST_STALE_MS);
+      await handleMembershipRefresh();
+    } catch (err: any) {
+      if (isOfflineOrServerDown(err)) {
+        setIsOffline(true);
+        setError('Server unreachable. Reconnect to remove a family member.');
+      } else {
+        handleActionError(err, 'Could not remove family member. Try again.');
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const deleteDialogMeta = useMemo(() => {
     if (!deleteTarget) return null;
     switch (deleteTarget.kind) {
@@ -2053,6 +2153,12 @@ export default function BajarApp() {
             'This removes this badge from all items that use it. Items themselves will remain in your lists.',
           confirmLabel: 'Delete badge',
         };
+      case 'familyMember':
+        return {
+          title: `Remove "${deleteTarget.member.name}" from family?`,
+          description: `${deleteTarget.member.email} will no longer see or edit your lists, and you will no longer see or edit theirs.`,
+          confirmLabel: 'Remove member',
+        };
     }
   }, [deleteTarget, activeListId, items, foods.length, taxonomies]);
 
@@ -2072,6 +2178,8 @@ export default function BajarApp() {
         await handleDeletePriceLog(target.item.id, target.log.id);
       } else if (target.kind === 'badge') {
         await handleDeleteBadge(target.badge.id);
+      } else if (target.kind === 'familyMember') {
+        await handleRemoveFamilyMember(target.member.connectionId);
       }
     } finally {
       setDeleteTarget(null);
@@ -2116,7 +2224,13 @@ export default function BajarApp() {
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <button
             type="button"
-            onClick={() => setViewMode((prev) => (prev === 'settings' ? 'my' : 'settings'))}
+            onClick={() => {
+              const nextMode = viewMode === 'settings' ? 'my' : 'settings';
+              setViewMode(nextMode);
+              if (nextMode === 'settings') {
+                void refreshFamily(true);
+              }
+            }}
             onCopy={(e) => e.preventDefault()}
             onContextMenu={(e) => e.preventDefault()}
             title="Open Settings"
@@ -2125,7 +2239,14 @@ export default function BajarApp() {
             className="min-w-0 select-none text-left transition-opacity hover:opacity-80"
           >
             <h1 className="text-xl font-semibold tracking-tight text-ink">বাজার ট্র্যাকার</h1>
-            <p className="truncate text-xs text-ink-secondary">{user.name}</p>
+            <div className="flex items-center gap-2">
+              <p className="truncate text-xs text-ink-secondary">{user.name}</p>
+              {family.incoming.length > 0 && (
+                <span className="shrink-0 rounded-full border border-ink bg-ink px-2 py-0.5 text-[10px] font-medium text-white">
+                  {family.incoming.length} family request
+                </span>
+              )}
+            </div>
           </button>
           <div className="flex items-center gap-1.5">
             <PwaInstallButton />
@@ -2235,6 +2356,11 @@ export default function BajarApp() {
                 >
                   {lists.map((l) => {
                     const active = l.id === activeListId;
+                    const isSharedWithFamily =
+                      l.isOwner === false ||
+                      (family.members.length > 0 &&
+                        (l.familyShareScope === 'ALL' ||
+                          (l.familyShareScope === 'SELECTED' && (l.sharedMemberIds?.length ?? 0) > 0)));
                     return (
                       <button
                         key={l.id}
@@ -2245,7 +2371,11 @@ export default function BajarApp() {
                             : 'border-hairline bg-surface text-ink-secondary hover:text-ink'
                           }`}
                       >
-                        {l.name}
+                        {isSharedWithFamily && <Users className="h-3 w-3 opacity-80" strokeWidth={1.5} />}
+                        <span>
+                          {l.name}
+                          {l.isOwner === false && l.ownerName ? ` · ${l.ownerName.split(' ')[0]}` : ''}
+                        </span>
                         {l.isPublic && <Globe className="h-3 w-3 opacity-80" strokeWidth={1.5} />}
                       </button>
                     );
@@ -2485,6 +2615,19 @@ export default function BajarApp() {
               </Button>
             </div>
           </div>
+
+          <FamilySettingsSection
+            overview={family}
+            isOffline={isOffline}
+            busy={submitting}
+            onOverviewChange={(next) => {
+              setFamily(next);
+              clientCache.set(CACHE_KEYS.family, next, DEFAULT_LIST_STALE_MS);
+            }}
+            onMembershipChanged={handleMembershipRefresh}
+            onRequestRemoveMember={(member) => setDeleteTarget({ kind: 'familyMember', member })}
+            onSessionError={handleSessionReset}
+          />
         </section>
       )}
 
@@ -2775,14 +2918,17 @@ export default function BajarApp() {
                   onChange={(e) => setListDescription(e.target.value)}
                   placeholder="Description (optional)"
                 />
-                <label className="flex items-center gap-2 text-sm text-ink">
-                  <input
-                    type="checkbox"
-                    checked={listIsPublic}
-                    onChange={(e) => setListIsPublic(e.target.checked)}
-                  />
-                  Make list public (other logged-in users can view and save it in Explore)
-                </label>
+                <ListSharingFields
+                  isOwner={drawerMode === 'list' || selectedList?.isOwner !== false}
+                  ownerName={selectedList?.ownerName}
+                  isPublic={listIsPublic}
+                  familyShareScope={listFamilyScope}
+                  sharedMemberIds={listSharedMemberIds}
+                  familyMembers={family.members}
+                  onChangePublic={setListIsPublic}
+                  onChangeFamilyScope={setListFamilyScope}
+                  onChangeSharedMemberIds={setListSharedMemberIds}
+                />
 
                 {drawerMode === 'list' ? (
                   <>
@@ -2811,7 +2957,7 @@ export default function BajarApp() {
                       <Button type="submit" disabled={submitting} className="flex-1 py-2.5 text-sm">
                         {submitting ? 'Saving...' : 'Update list'}
                       </Button>
-                      {!selectedList?.isDefault && (
+                      {!selectedList?.isDefault && selectedList?.isOwner !== false && (
                         <Button
                           type="button"
                           variant="danger"
@@ -2823,7 +2969,7 @@ export default function BajarApp() {
                         </Button>
                       )}
                     </div>
-                    {selectedList?.isDefault && (
+                    {selectedList?.isDefault && selectedList?.isOwner !== false && (
                       <p className="text-xs text-ink-secondary">
                         Your initial General List cannot be deleted, but you can rename or toggle public visibility.
                       </p>

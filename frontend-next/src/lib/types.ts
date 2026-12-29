@@ -21,15 +21,67 @@ export interface AuthResponse {
   user: AuthUser;
 }
 
+export type ListFamilyShareScope = 'NONE' | 'ALL' | 'SELECTED';
+
 export interface BajarList {
   id: string;
   name: string;
   description?: string | null;
   isDefault: boolean;
   isPublic: boolean;
+  familyShareScope?: ListFamilyShareScope;
+  sharedMemberIds?: string[];
+  isOwner?: boolean;
+  ownerName?: string | null;
+  ownerEmail?: string | null;
   itemCount: number;
   foodCount: number;
   groupCount: number;
+}
+
+export interface FamilyMember {
+  connectionId: string;
+  userId: string;
+  name: string;
+  email: string;
+  avatarUrl?: string | null;
+  connectedAt: string;
+  role: 'invited_by_you' | 'invited_you';
+}
+
+export interface FamilyInvitation {
+  connectionId: string;
+  userId: string;
+  name: string;
+  email: string;
+  avatarUrl?: string | null;
+  createdAt: string;
+}
+
+export interface FamilyOverview {
+  members: FamilyMember[];
+  incoming: FamilyInvitation[];
+  outgoing: FamilyInvitation[];
+}
+
+export type InviteEmailStatus =
+  | 'invited'
+  | 'accepted_mutual'
+  | 'already_invited'
+  | 'already_connected'
+  | 'not_found'
+  | 'self';
+
+export interface InviteEmailResult {
+  email: string;
+  status: InviteEmailStatus;
+  name?: string;
+  message: string;
+}
+
+export interface InviteFamilyResponse {
+  results: InviteEmailResult[];
+  overview: FamilyOverview;
 }
 
 export interface BajarTaxonomy {
